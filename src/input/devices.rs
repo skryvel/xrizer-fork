@@ -124,6 +124,14 @@ fn get_hmd_pose(
     Some(vr::space_relation_to_openvr_pose(location, velocity))
 }
 
+/// Linear velocity gained by a point at `transform`'s translation offset from
+/// the raw pose, due to the controller's angular velocity: w x r, with the
+/// offset arm rotated into tracking space.
+fn offset_velocity_delta(transform: &Mat4, raw_orientation: Quat, angular_velocity: Vec3) -> Vec3 {
+    let arm = raw_orientation * transform.w_axis.truncate();
+    angular_velocity.cross(arm)
+}
+
 fn get_controller_pose(
     xr_data: &OpenXrData<impl crate::openxr_data::Compositor>,
     session_data: &SessionData,
@@ -175,6 +183,26 @@ fn get_controller_pose(
     // Transform location & orientation based on profile's hand+pose
     // transformation matrix.
     if let Some(p_type) = pose_type {
+        // An offset point on a rotating controller moves faster than the raw
+        // pose - without the w x r term, throws computed from this pose's
+        // velocity come out weak or dead (most visible in wrist-flick throws).
+        if let Some(transform) = controller.pose_offset(p_type)
+            && velocity.velocity_flags.contains(
+                xr::SpaceVelocityFlags::LINEAR_VALID | xr::SpaceVelocityFlags::ANGULAR_VALID,
+            )
+        {
+            let o = location.pose.orientation;
+            let raw_orientation = Quat::from_xyzw(o.x, o.y, o.z, o.w);
+            let angular = Vec3::new(
+                velocity.angular_velocity.x,
+                velocity.angular_velocity.y,
+                velocity.angular_velocity.z,
+            );
+            let delta = offset_velocity_delta(&transform, raw_orientation, angular);
+            velocity.linear_velocity.x += delta.x;
+            velocity.linear_velocity.y += delta.y;
+            velocity.linear_velocity.z += delta.z;
+        }
         location.pose = controller.transform_pose(location.pose, p_type);
     }
 
@@ -249,9 +277,21 @@ impl TrackedDevice {
             .filter(|val| val.bPoseIsValid)
             .zip(pose_type)
             .map(|(mut val, p_type)| {
-                val.mDeviceToAbsoluteTracking = vr::HmdMatrix34_t::from(
-                    self.transform_pose(xr::Posef::from(val.mDeviceToAbsoluteTracking), p_type),
-                );
+                let raw_pose = xr::Posef::from(val.mDeviceToAbsoluteTracking);
+                // See offset_velocity_delta: the offset point gains w x r.
+                if let Some(transform) = self.pose_offset(p_type) {
+                    let o = raw_pose.orientation;
+                    let delta = offset_velocity_delta(
+                        &transform,
+                        Quat::from_xyzw(o.x, o.y, o.z, o.w),
+                        Vec3::from_array(val.vAngularVelocity.v),
+                    );
+                    val.vVelocity.v[0] += delta.x;
+                    val.vVelocity.v[1] += delta.y;
+                    val.vVelocity.v[2] += delta.z;
+                }
+                val.mDeviceToAbsoluteTracking =
+                    vr::HmdMatrix34_t::from(self.transform_pose(raw_pose, p_type));
                 val
             })
             .or(cache_val)
@@ -307,6 +347,14 @@ impl TrackedDevice {
             TrackedDeviceType::Controller { hand, .. } => Some(hand),
             _ => None,
         }
+    }
+
+    /// The transformation matrix for the given pose type, if the device's
+    /// profile defines one.
+    pub fn pose_offset(&self, pose_type: BoundPoseType) -> Option<Mat4> {
+        let profile = self.profile_data.as_ref()?;
+        let hand = self.get_controller_hand()?;
+        profile.pose_transformation(hand, pose_type)
     }
 
     /// Modify a pose's position & orientation if the device defines a
@@ -788,5 +836,36 @@ mod tests {
             .get_device_string_tracked_property(2, vr::ETrackedDeviceProperty::SerialNumber_String)
             .unwrap();
         assert_eq!(serial.to_str().unwrap(), "FAKEXR-SERIAL");
+    }
+}
+
+#[cfg(test)]
+mod velocity_tests {
+    use super::offset_velocity_delta;
+    use glam::{Mat4, Quat, Vec3};
+
+    #[test]
+    fn offset_point_gains_omega_cross_r() {
+        // 10cm offset along +X, spinning 2 rad/s around +Z, identity orientation:
+        // v = w x r = (0,0,2) x (0.1,0,0) = (0, 0.2, 0)
+        let transform = Mat4::from_translation(Vec3::new(0.1, 0.0, 0.0));
+        let delta = offset_velocity_delta(&transform, Quat::IDENTITY, Vec3::new(0.0, 0.0, 2.0));
+        assert!(
+            (delta - Vec3::new(0.0, 0.2, 0.0)).length() < 1e-6,
+            "{delta:?}"
+        );
+
+        // Same, but the controller is rotated 90 degrees around +Z: the arm now
+        // points along +Y, so v = (0,0,2) x (0,0.1,0) = (-0.2, 0, 0)
+        let rotated = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let delta = offset_velocity_delta(&transform, rotated, Vec3::new(0.0, 0.0, 2.0));
+        assert!(
+            (delta - Vec3::new(-0.2, 0.0, 0.0)).length() < 1e-5,
+            "{delta:?}"
+        );
+
+        // No rotation, no extra velocity
+        let delta = offset_velocity_delta(&transform, Quat::IDENTITY, Vec3::ZERO);
+        assert!(delta.length() < 1e-9);
     }
 }
