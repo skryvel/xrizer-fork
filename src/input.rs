@@ -1037,6 +1037,24 @@ impl<C: openxr_data::Compositor> vr::IVRInput011_Interface for Input<C> {
             let pose = self
                 .get_controller_pose(hand, Some(origin), pose_type)
                 .unwrap_or_default();
+            if log::log_enabled!(log::Level::Trace) {
+                let m = &pose.mDeviceToAbsoluteTracking.m;
+                let v = &pose.vVelocity.v;
+                let av = &pose.vAngularVelocity.v;
+                trace!(
+                    "pose data {hand:?} {pose_type:?}: pos=({:.3}, {:.3}, {:.3}) vel=({:.3}, {:.3}, {:.3}) angvel=({:.2}, {:.2}, {:.2}) valid={}",
+                    m[0][3],
+                    m[1][3],
+                    m[2][3],
+                    v[0],
+                    v[1],
+                    v[2],
+                    av[0],
+                    av[1],
+                    av[2],
+                    pose.bPoseIsValid,
+                );
+            }
             action_data.write(vr::InputPoseActionData_t {
                 bActive: true,
                 activeOrigin: active_origin,
