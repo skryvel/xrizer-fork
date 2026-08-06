@@ -1208,7 +1208,7 @@ fn action_origins_and_localized_names() {
 #[test]
 fn synthesized_velocity_from_history() {
     use super::HandSpace;
-    use glam::Vec3;
+    use glam::{Quat, Vec3};
 
     let space = HandSpace {
         hand: Hand::Left,
@@ -1218,28 +1218,62 @@ fn synthesized_velocity_from_history() {
     };
     let origin = vr::ETrackingUniverseOrigin::Standing;
 
-    // 1 m/s along +X, sampled every 10ms
+    // 1 m/s along +X while spinning at 2 rad/s around +Y, sampled every 10ms
+    let spin = 2.0f32;
     let mut out = None;
     for i in 0..6i64 {
+        let t = i as f32 * 0.01;
         out = space.update_history_and_velocity(
             i * 10_000_000,
-            Vec3::new(0.01 * i as f32, 0.0, 0.0),
+            Vec3::new(t, 0.0, 0.0),
+            Quat::from_rotation_y(spin * t),
             origin,
         );
     }
     let v = out.expect("velocity after enough history");
-    assert!((v - Vec3::X).length() < 1e-3, "{v:?}");
+    assert!((v.linear - Vec3::X).length() < 1e-3, "{:?}", v.linear);
+    assert!(
+        (v.angular - Vec3::Y * spin).length() < 1e-3,
+        "{:?}",
+        v.angular
+    );
 
     // repeated queries at the same predicted time don't corrupt the window
     let v2 = space
-        .update_history_and_velocity(50_000_000, Vec3::new(0.05, 0.0, 0.0), origin)
+        .update_history_and_velocity(
+            50_000_000,
+            Vec3::new(0.05, 0.0, 0.0),
+            Quat::from_rotation_y(spin * 0.05),
+            origin,
+        )
         .unwrap();
-    assert!((v2 - v).length() < 1e-3, "{v2:?}");
+    assert!((v2.linear - v.linear).length() < 1e-3, "{:?}", v2.linear);
+
+    // a rotation past half a turn still reports the short way round, not backwards
+    let space = HandSpace {
+        hand: Hand::Left,
+        hand_path: xr::Path::NULL,
+        raw: Default::default(),
+        pose_history: Default::default(),
+    };
+    let mut out = None;
+    for i in 0..3i64 {
+        let angle = i as f32 * 1.4; // 0, 1.4, 2.8 rad - under pi in total
+        out = space.update_history_and_velocity(
+            i * 20_000_000,
+            Vec3::ZERO,
+            Quat::from_rotation_y(angle),
+            origin,
+        );
+    }
+    let v = out.expect("velocity after enough history");
+    assert!(v.angular.y > 0.0, "spinning backwards: {:?}", v.angular);
 
     // switching tracking origins invalidates the old samples
     let after_switch = space.update_history_and_velocity(
         60_000_000,
         Vec3::ZERO,
+        Quat::IDENTITY,
         vr::ETrackingUniverseOrigin::Seated,
     );
     assert!(after_switch.is_none());

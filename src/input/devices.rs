@@ -160,23 +160,36 @@ fn get_controller_pose(
     };
 
     if crate::quirks::synthesized_velocity()
-        && location
-            .location_flags
-            .contains(xr::SpaceLocationFlags::POSITION_VALID)
+        && location.location_flags.contains(
+            xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+        )
     {
         let pos = location.pose.position;
+        let rot = location.pose.orientation;
         if let Some(v) = spaces.update_history_and_velocity(
             xr_data.display_time.get().as_nanos(),
             Vec3::new(pos.x, pos.y, pos.z),
+            Quat::from_xyzw(rot.x, rot.y, rot.z, rot.w),
             origin,
         ) {
-            let v = v.clamp_length_max(crate::quirks::MAX_SYNTHESIZED_SPEED);
+            let linear = v
+                .linear
+                .clamp_length_max(crate::quirks::MAX_SYNTHESIZED_SPEED);
             velocity.linear_velocity = xr::Vector3f {
-                x: v.x,
-                y: v.y,
-                z: v.z,
+                x: linear.x,
+                y: linear.y,
+                z: linear.z,
             };
-            velocity.velocity_flags |= xr::SpaceVelocityFlags::LINEAR_VALID;
+            let angular = v
+                .angular
+                .clamp_length_max(crate::quirks::MAX_SYNTHESIZED_ANGULAR_SPEED);
+            velocity.angular_velocity = xr::Vector3f {
+                x: angular.x,
+                y: angular.y,
+                z: angular.z,
+            };
+            velocity.velocity_flags |=
+                xr::SpaceVelocityFlags::LINEAR_VALID | xr::SpaceVelocityFlags::ANGULAR_VALID;
         }
     }
 

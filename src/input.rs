@@ -1041,11 +1041,23 @@ impl<C: openxr_data::Compositor> vr::IVRInput011_Interface for Input<C> {
                 let m = &pose.mDeviceToAbsoluteTracking.m;
                 let v = &pose.vVelocity.v;
                 let av = &pose.vAngularVelocity.v;
+                // The frame time identifies which poses belong together; wall
+                // clock timestamps are too coarse to pair them reliably.
+                let frame = self.openxr.display_time.get().as_nanos();
+                let rot = glam::Quat::from_mat3(&glam::Mat3::from_cols(
+                    glam::Vec3::new(m[0][0], m[1][0], m[2][0]),
+                    glam::Vec3::new(m[0][1], m[1][1], m[2][1]),
+                    glam::Vec3::new(m[0][2], m[1][2], m[2][2]),
+                ));
                 trace!(
-                    "pose data {hand:?} {pose_type:?}: pos=({:.3}, {:.3}, {:.3}) vel=({:.3}, {:.3}, {:.3}) angvel=({:.2}, {:.2}, {:.2}) valid={}",
+                    "pose data {hand:?} {pose_type:?} frame={frame}: pos=({:.5}, {:.5}, {:.5}) quat=({:.5}, {:.5}, {:.5}, {:.5}) vel=({:.4}, {:.4}, {:.4}) angvel=({:.4}, {:.4}, {:.4}) valid={}",
                     m[0][3],
                     m[1][3],
                     m[2][3],
+                    rot.x,
+                    rot.y,
+                    rot.z,
+                    rot.w,
                     v[0],
                     v[1],
                     v[2],
@@ -1956,6 +1968,12 @@ impl PoseData {
     }
 }
 
+/// Velocities derived from the pose stream rather than reported by the runtime.
+pub struct SynthesizedVelocity {
+    pub linear: glam::Vec3,
+    pub angular: glam::Vec3,
+}
+
 struct HandSpace {
     hand: Hand,
     hand_path: xr::Path,
@@ -1966,7 +1984,9 @@ struct HandSpace {
 
     /// Recent (time, position, origin) samples of the raw pose, for synthesizing
     /// linear velocities from position deltas (see the synthesized_velocity quirk).
-    pose_history: Mutex<std::collections::VecDeque<(i64, glam::Vec3, vr::ETrackingUniverseOrigin)>>,
+    pose_history: Mutex<
+        std::collections::VecDeque<(i64, glam::Vec3, glam::Quat, vr::ETrackingUniverseOrigin)>,
+    >,
 }
 
 struct SpaceReadGuard<'a>(RwLockReadGuard<'a, Option<xr::Space>>);
@@ -1984,22 +2004,23 @@ impl HandSpace {
         &self,
         time_ns: i64,
         position: glam::Vec3,
+        orientation: glam::Quat,
         origin: vr::ETrackingUniverseOrigin,
-    ) -> Option<glam::Vec3> {
+    ) -> Option<SynthesizedVelocity> {
         const WINDOW_NS: i64 = 60_000_000; // 60ms
         const MIN_SPAN_NS: i64 = 8_000_000; // don't divide over tiny spans
 
         let mut history = self.pose_history.lock().unwrap();
         match history.back() {
             // several queries per frame share the same predicted time
-            Some(&(t, _, o)) if t == time_ns && o == origin => {}
-            Some(&(_, _, o)) if o != origin => {
+            Some(&(t, _, _, o)) if t == time_ns && o == origin => {}
+            Some(&(_, _, _, o)) if o != origin => {
                 // origin switched; old samples are in a different space
                 history.clear();
-                history.push_back((time_ns, position, origin));
+                history.push_back((time_ns, position, orientation, origin));
             }
             _ => {
-                history.push_back((time_ns, position, origin));
+                history.push_back((time_ns, position, orientation, origin));
             }
         }
         while let Some(&(t, ..)) = history.front() {
@@ -2010,12 +2031,26 @@ impl HandSpace {
             }
         }
 
-        let &(t0, p0, _) = history.front()?;
+        let &(t0, p0, q0, _) = history.front()?;
         let span = time_ns - t0;
         if span < MIN_SPAN_NS {
             return None;
         }
-        Some((position - p0) / (span as f32 / 1e9))
+        let seconds = span as f32 / 1e9;
+
+        // The rotation that took us from the oldest sample to now, as an
+        // axis-angle in tracking space; dividing by the elapsed time gives the
+        // average angular velocity over the window.
+        let delta = (orientation * q0.conjugate()).normalize();
+        // A quaternion and its negation are the same rotation - pick the one
+        // describing the shorter way round, or we report spinning backwards.
+        let delta = if delta.w < 0.0 { -delta } else { delta };
+        let (axis, angle) = delta.to_axis_angle();
+
+        Some(SynthesizedVelocity {
+            linear: (position - p0) / seconds,
+            angular: axis * (angle / seconds),
+        })
     }
 
     pub fn try_get_or_init_raw(

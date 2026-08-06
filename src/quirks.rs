@@ -26,6 +26,10 @@ pub struct Quirks {
 /// Slightly above the fastest plausible human hand speed.
 pub const MAX_SYNTHESIZED_SPEED: f32 = 12.0;
 
+/// Same idea for angular velocity: a hand rotating faster than this is a
+/// tracking glitch, not a wrist.
+pub const MAX_SYNTHESIZED_ANGULAR_SPEED: f32 = 50.0;
+
 /// Whether to report linear velocities computed from position deltas, honouring
 /// the XRIZER_SYNTHESIZED_VELOCITY override.
 pub fn synthesized_velocity() -> bool {
