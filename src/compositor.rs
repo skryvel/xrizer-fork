@@ -40,6 +40,16 @@ pub struct Compositor {
     timing_mode: Mutex<vr::EVRCompositorTimingMode>,
     frame_state: Mutex<FrameState>,
     focused: Once,
+    /// Stage override model (SetStageOverride_Async), loaded asynchronously.
+    stage: Arc<StageSlot>,
+}
+
+#[derive(Default)]
+struct StageSlot {
+    /// Bumped on every SetStageOverride_Async/ClearStageOverride call so
+    /// loads finishing after a newer call are discarded.
+    generation: AtomicU32,
+    model: Mutex<Option<Arc<crate::stage::StageModel>>>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -96,6 +106,7 @@ impl Compositor {
             timing_mode: vr::EVRCompositorTimingMode::Implicit.into(),
             frame_state: FrameState::Submitted.into(),
             focused: Once::new(),
+            stage: Default::default(),
         }
     }
 
@@ -328,15 +339,76 @@ impl vr::IVRCompositor029_Interface for Compositor {
         crate::warn_unimplemented!("GetCompositorBenchmarkResults");
         false
     }
-    fn ClearStageOverride(&self) {}
+    fn ClearStageOverride(&self) {
+        debug!("ClearStageOverride");
+        self.stage.generation.fetch_add(1, Ordering::Relaxed);
+        self.stage.model.lock().unwrap().take();
+    }
     fn SetStageOverride_Async(
         &self,
-        _pchRenderModelPath: *const std::ffi::c_char,
-        _pTransform: *const vr::HmdMatrix34_t,
-        _pRenderSettings: *const vr::Compositor_StageRenderSettings,
-        _nSizeOfRenderSettings: u32,
+        pchRenderModelPath: *const std::ffi::c_char,
+        pTransform: *const vr::HmdMatrix34_t,
+        pRenderSettings: *const vr::Compositor_StageRenderSettings,
+        nSizeOfRenderSettings: u32,
     ) -> vr::EVRCompositorError {
-        crate::warn_unimplemented!("SetStageOverride_Async");
+        let path = (!pchRenderModelPath.is_null())
+            .then(|| unsafe { std::ffi::CStr::from_ptr(pchRenderModelPath) });
+        let transform = unsafe { pTransform.as_ref() };
+        let settings = if nSizeOfRenderSettings as usize
+            >= std::mem::size_of::<vr::Compositor_StageRenderSettings>()
+        {
+            unsafe { pRenderSettings.as_ref() }
+        } else {
+            None
+        };
+        info!(
+            "SetStageOverride_Async: path: {path:?}, transform: {transform:?}, settings: {settings:?}"
+        );
+
+        let Some(path) = path else {
+            return vr::EVRCompositorError::RequestFailed;
+        };
+        const IDENTITY: vr::HmdMatrix34_t = vr::HmdMatrix34_t {
+            m: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+        };
+        let transform = transform.copied().unwrap_or(IDENTITY);
+        let settings = settings.copied().unwrap_or_default();
+
+        let generation = self.stage.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let slot = self.stage.clone();
+        let path = std::path::PathBuf::from(path.to_string_lossy().into_owned());
+        std::thread::spawn(move || {
+            match crate::stage::StageModel::load(&path, transform, settings) {
+                Ok(model) => {
+                    info!(
+                        "Loaded stage model {path:?}: {} vertices, {} triangles, texture: {}",
+                        model.vertices.len(),
+                        model.indices.len() / 3,
+                        model
+                            .texture
+                            .as_ref()
+                            .map(|t| format!(
+                                "{}x{} {:?} ({} mips)",
+                                t.width,
+                                t.height,
+                                t.format,
+                                t.mips.len()
+                            ))
+                            .unwrap_or_else(|| "none".into()),
+                    );
+                    if slot.generation.load(Ordering::Relaxed) == generation {
+                        *slot.model.lock().unwrap() = Some(Arc::new(model));
+                    } else {
+                        debug!("discarding stale stage model load");
+                    }
+                }
+                Err(e) => warn!("Failed to load stage override {path:?}: {e}"),
+            }
+        });
         vr::EVRCompositorError::None
     }
     fn IsCurrentSceneFocusAppLoading(&self) -> bool {
@@ -539,12 +611,18 @@ impl vr::IVRCompositor029_Interface for Compositor {
         0.0
     }
     fn FadeGrid(&self, _fSeconds: f32, bFadeGridIn: bool) {
+        debug!("FadeGrid: {bFadeGridIn}");
         #[macros::any_graphics(DynFrameController)]
         fn set_fade_grid<G: GraphicsBackend + 'static>(
             ctrl: &mut FrameController<G>,
             app_fade_grid: bool,
         ) {
             ctrl.app_fade_grid = app_fade_grid;
+            if app_fade_grid {
+                ctrl.fade_grid_since.get_or_insert_with(Instant::now);
+            } else {
+                ctrl.fade_grid_since = None;
+            }
         }
 
         self.openxr
@@ -652,11 +730,14 @@ impl vr::IVRCompositor029_Interface for Compositor {
             system: &System,
             display_time: xr::Time,
             overlays: Option<&OverlayMan>,
+            stage_model: Option<&std::sync::Arc<crate::stage::StageModel>>,
         ) where
             for<'b> &'b crate::overlay::AnySwapchainMap:
                 TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
+            for<'a> &'a openxr_data::GraphicalSession:
+                TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
         {
-            ctrl.end_frame(session_data, system, display_time, overlays)
+            ctrl.end_frame(session_data, system, display_time, overlays, stage_model)
         }
 
         let session_data = self.openxr.session_data.get();
@@ -675,11 +756,13 @@ impl vr::IVRCompositor029_Interface for Compositor {
         let display_time = self.openxr.display_time.get();
         let overlays = self.overlays.get();
 
+        let stage_model = self.stage.model.lock().unwrap().clone();
         ctrl.with_any_graphics_mut::<end_frame>((
             &session_data,
             &system,
             display_time,
             overlays.as_deref(),
+            stage_model.as_ref(),
         ));
 
         self.frame_state
@@ -1036,7 +1119,56 @@ struct FrameController<G: GraphicsBackend> {
     app_fade_grid: bool,
     eyes_submitted: [Option<SubmittedEye>; 2],
     submitting_null: bool,
+    /// Set while the app has faded to the grid (FadeGrid), tracking when the
+    /// fade started.
+    fade_grid_since: Option<Instant>,
+    hint: HintState<G::Api>,
+    stage_swapchain: Option<StageSwapchain<G::Api>>,
     backend: G,
+}
+
+/// Swapchain the stage override model is rendered into (one array layer per
+/// eye), submitted as an extra projection layer while the app is faded to the
+/// grid.
+struct StageSwapchain<Api: xr::Graphics> {
+    swapchain: xr::Swapchain<Api>,
+    images: Vec<Api::SwapchainImage>,
+    extent: xr::Extent2Di,
+}
+
+/// A hint shown to the user when the app has faded to the grid for a while.
+/// On SteamVR, apps show a stage/skybox during loading and may sit there
+/// waiting for input (e.g. Half-Life: Alyx's "Press Trigger to Start" screen,
+/// presented via the unimplemented SetStageOverride_Async), which leaves the
+/// user staring at a featureless void with no idea the app is waiting on them.
+enum HintState<Api: xr::Graphics> {
+    Untried,
+    Unsupported,
+    Ready(xr::Swapchain<Api>),
+}
+
+mod fade_hint {
+    use lz4_flex::frame::FrameDecoder;
+    use std::io::Read;
+    use std::sync::LazyLock;
+
+    pub const WIDTH: u32 = 1024;
+    pub const HEIGHT: u32 = 256;
+    /// How long the app must continuously hold the grid fade before the hint
+    /// appears. Normal loading transitions stay below this.
+    pub const DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+    /// Distance in front of the head, in meters.
+    pub const DISTANCE: f32 = 1.4;
+    /// Width of the quad, in meters.
+    pub const QUAD_WIDTH: f32 = 1.0;
+
+    pub static PIXELS: LazyLock<Vec<u8>> = LazyLock::new(|| {
+        let mut data = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+        FrameDecoder::new(&include_bytes!("../resources/hint/fade_hint_1024x256.rgba.lz4")[..])
+            .read_to_end(&mut data)
+            .expect("Failed to decompress fade hint image");
+        data
+    });
 }
 supported_backends_enum!(enum DynFrameController: FrameController);
 
@@ -1125,6 +1257,9 @@ impl<G: GraphicsBackend> FrameController<G> {
             app_fade_grid: false,
             eyes_submitted: Default::default(),
             submitting_null: false,
+            fade_grid_since: None,
+            hint: HintState::Untried,
+            stage_swapchain: None,
             backend,
         }
     }
@@ -1282,16 +1417,207 @@ impl<G: GraphicsBackend> FrameController<G> {
         Ok(())
     }
 
+    /// Creates the fade hint swapchain and fills it with the embedded hint
+    /// image, if the backend supports it.
+    fn ensure_hint(&mut self, session_data: &SessionData)
+    where
+        for<'a> &'a openxr_data::GraphicalSession:
+            TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
+    {
+        if !matches!(self.hint, HintState::Untried) {
+            return;
+        }
+        self.hint = HintState::Unsupported;
+        let Some(format) = self.backend.srgba_swapchain_format() else {
+            return;
+        };
+        let info = xr::SwapchainCreateInfo::<G::Api> {
+            create_flags: xr::SwapchainCreateFlags::STATIC_IMAGE,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+                | xr::SwapchainUsageFlags::TRANSFER_DST,
+            format,
+            sample_count: 1,
+            width: fade_hint::WIDTH,
+            height: fade_hint::HEIGHT,
+            face_count: 1,
+            array_size: 1,
+            mip_count: 1,
+        };
+        let mut swapchain = match session_data.create_swapchain(&info) {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Failed to create fade hint swapchain: {e}");
+                return;
+            }
+        };
+        let filled = swapchain
+            .enumerate_images()
+            .ok()
+            .and_then(|mut images| {
+                let idx = swapchain.acquire_image().ok()?;
+                swapchain.wait_image(xr::Duration::INFINITE).ok()?;
+                let uploaded = self.backend.upload_rgba_pixels(
+                    images.swap_remove(idx as usize),
+                    xr::Extent2Di {
+                        width: fade_hint::WIDTH as i32,
+                        height: fade_hint::HEIGHT as i32,
+                    },
+                    &fade_hint::PIXELS,
+                );
+                swapchain.release_image().ok()?;
+                uploaded.then_some(())
+            })
+            .is_some();
+
+        if filled {
+            debug!("fade hint ready");
+            self.hint = HintState::Ready(swapchain);
+        } else {
+            warn!("Failed to fill fade hint swapchain");
+        }
+    }
+
+    /// Creates the swapchain the stage override is rendered into.
+    fn ensure_stage_swapchain(&mut self, session_data: &SessionData, system: &System)
+    where
+        for<'a> &'a openxr_data::GraphicalSession:
+            TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
+    {
+        if self.stage_swapchain.is_some() {
+            return;
+        }
+        let Some(format) = self.backend.srgba_swapchain_format() else {
+            return;
+        };
+        let (mut width, mut height) = (0u32, 0u32);
+        <System as vr::IVRSystem026_Interface>::GetRecommendedRenderTargetSize(
+            system,
+            &mut width,
+            &mut height,
+        );
+        if width == 0 || height == 0 {
+            return;
+        }
+        let info = xr::SwapchainCreateInfo::<G::Api> {
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT,
+            format,
+            sample_count: 1,
+            width,
+            height,
+            face_count: 1,
+            array_size: 2,
+            mip_count: 1,
+        };
+        match session_data.create_swapchain(&info) {
+            Ok(swapchain) => match swapchain.enumerate_images() {
+                Ok(images) => {
+                    debug!("created stage swapchain ({width}x{height})");
+                    self.stage_swapchain = Some(StageSwapchain {
+                        swapchain,
+                        images,
+                        extent: xr::Extent2Di {
+                            width: width as i32,
+                            height: height as i32,
+                        },
+                    });
+                }
+                Err(e) => warn!("Failed to enumerate stage swapchain images: {e}"),
+            },
+            Err(e) => warn!("Failed to create stage swapchain: {e}"),
+        }
+    }
+
     fn end_frame(
         &mut self,
         session_data: &SessionData,
         system: &System,
         display_time: xr::Time,
         overlays: Option<&OverlayMan>,
+        stage_model: Option<&std::sync::Arc<crate::stage::StageModel>>,
     ) where
         for<'b> &'b crate::overlay::AnySwapchainMap:
             TryInto<&'b crate::overlay::SwapchainMap<G::Api>, Error: std::fmt::Display>,
+        for<'a> &'a openxr_data::GraphicalSession:
+            TryInto<&'a openxr_data::Session<G::Api>, Error: std::fmt::Display>,
     {
+        // While the app is faded to the grid and has installed a stage
+        // override, render the stage and submit it as an extra projection
+        // layer - this is the environment SteamVR users see during loading
+        // screens (e.g. Half-Life: Alyx's "Press Trigger to Start" room).
+        let mut stage_views = None;
+        if self.app_fade_grid
+            && let Some(model) = stage_model
+        {
+            self.ensure_stage_swapchain(session_data, system);
+            if let Some(stage) = self.stage_swapchain.as_mut() {
+                let crate::system::ViewData { flags, views } =
+                    system.get_views(session_data.current_origin_as_reference_space());
+                if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
+                    && let Ok(idx) = stage.swapchain.acquire_image()
+                {
+                    let mut rendered = false;
+                    if stage.swapchain.wait_image(xr::Duration::INFINITE).is_ok() {
+                        rendered = self.backend.render_stage(
+                            model,
+                            &stage.images[idx as usize],
+                            stage.extent,
+                            &views,
+                        );
+                    }
+                    let _ = stage.swapchain.release_image();
+                    if rendered {
+                        stage_views = Some(views);
+                    }
+                }
+            }
+        }
+
+        // If the app has been sitting on the grid fade for a while, it is
+        // likely waiting for user input on a screen we can't show (e.g. a
+        // stage override) - show a hint so the user isn't stuck in a void.
+        let show_hint = self
+            .fade_grid_since
+            .is_some_and(|since| since.elapsed() >= fade_hint::DELAY);
+        if show_hint {
+            self.ensure_hint(session_data);
+        }
+        let hint_pose = (show_hint && matches!(self.hint, HintState::Ready(_)))
+            .then(|| {
+                use glam::{Quat, Vec3};
+                let crate::system::ViewData { flags, views } =
+                    system.get_views(session_data.current_origin_as_reference_space());
+                if !flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                    return None;
+                }
+                let pos = if flags.contains(xr::ViewStateFlags::POSITION_VALID) {
+                    (Vec3::new(
+                        views[0].pose.position.x,
+                        views[0].pose.position.y,
+                        views[0].pose.position.z,
+                    ) + Vec3::new(
+                        views[1].pose.position.x,
+                        views[1].pose.position.y,
+                        views[1].pose.position.z,
+                    )) / 2.0
+                } else {
+                    Vec3::ZERO
+                };
+                let orientation = views[0].pose.orientation;
+                let rot =
+                    Quat::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w);
+                let pos = pos + rot * Vec3::new(0.0, 0.0, -fade_hint::DISTANCE);
+                Some(xr::Posef {
+                    orientation,
+                    position: xr::Vector3f {
+                        x: pos.x,
+                        y: pos.y,
+                        z: pos.z,
+                    },
+                })
+            })
+            .flatten();
+
         let mut proj_layer_views = Vec::new();
 
         if self.should_render
@@ -1366,6 +1692,62 @@ impl<G: GraphicsBackend> FrameController<G> {
         if let Some(overlay_man) = overlays {
             overlay_layers = overlay_man.get_layers(session_data, self.app_fade_grid);
             layers.extend(overlay_layers.iter().map(Deref::deref));
+        }
+
+        let stage_proj_views;
+        let stage_layer;
+        if let (Some(views), Some(stage)) = (stage_views, &self.stage_swapchain) {
+            stage_proj_views = views
+                .iter()
+                .enumerate()
+                .map(|(eye, view)| {
+                    xr::CompositionLayerProjectionView::new()
+                        .fov(view.fov)
+                        .pose(view.pose)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&stage.swapchain)
+                                .image_array_index(eye as u32)
+                                .image_rect(xr::Rect2Di {
+                                    offset: xr::Offset2Di::default(),
+                                    extent: stage.extent,
+                                }),
+                        )
+                })
+                .collect::<Vec<_>>();
+            stage_layer = xr::CompositionLayerProjection::new()
+                .space(session_data.tracking_space())
+                .views(&stage_proj_views);
+            layers.push(&stage_layer);
+        }
+
+        let hint_layer;
+        if let (Some(pose), HintState::Ready(swapchain)) = (hint_pose, &self.hint) {
+            hint_layer = xr::CompositionLayerQuad::new()
+                .space(session_data.tracking_space())
+                .layer_flags(
+                    xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                        | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                )
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .sub_image(
+                    xr::SwapchainSubImage::new()
+                        .swapchain(swapchain)
+                        .image_rect(xr::Rect2Di {
+                            offset: xr::Offset2Di::default(),
+                            extent: xr::Extent2Di {
+                                width: fade_hint::WIDTH as i32,
+                                height: fade_hint::HEIGHT as i32,
+                            },
+                        }),
+                )
+                .pose(pose)
+                .size(xr::Extent2Df {
+                    width: fade_hint::QUAD_WIDTH,
+                    height: fade_hint::QUAD_WIDTH * fade_hint::HEIGHT as f32
+                        / fade_hint::WIDTH as f32,
+                });
+            layers.push(&hint_layer);
         }
 
         self.stream
@@ -1601,6 +1983,14 @@ mod tests {
             let session = self.comp.openxr.session_data.get().session.as_raw();
             assert_eq!(fakexr::session_frame_state(session), state);
         }
+    }
+
+    #[test]
+    fn fade_hint_image_decodes() {
+        assert_eq!(
+            super::fade_hint::PIXELS.len(),
+            (super::fade_hint::WIDTH * super::fade_hint::HEIGHT * 4) as usize
+        );
     }
 
     #[test]
