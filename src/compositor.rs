@@ -983,6 +983,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
                 self.maybe_begin_frame(&session_data);
             }
         }
+        // Must not run while a session_data read guard is held - it takes the
+        // write lock to rebuild the seated space.
+        self.openxr.ensure_seated_zero();
+
         if let Some(system) = self.system.get() {
             system.reset_views();
         }
@@ -1003,6 +1007,7 @@ impl vr::IVRCompositor029_Interface for Compositor {
     }
 
     fn SetTrackingSpace(&self, origin: vr::ETrackingUniverseOrigin) {
+        log::info!("SetTrackingSpace: {origin:?}");
         self.openxr.set_tracking_space(origin);
     }
 }
@@ -1212,9 +1217,11 @@ impl<G: GraphicsBackend> FrameController<G> {
             .expect("Failed to enumerate swapchain images");
 
         backend.store_swapchain_images(images, create_info.format);
-        debug!(
-            "Created new swapchain: {}x{}, format = {:?}",
-            create_info.width, create_info.height, create_info.format
+        log::info!(
+            "Created new swapchain: {}x{} per eye, format = {:?} - compare with the recommended size above",
+            create_info.width,
+            create_info.height,
+            create_info.format
         );
 
         (swapchain, initial_format)

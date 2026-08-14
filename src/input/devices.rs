@@ -280,7 +280,16 @@ impl TrackedDevice {
                 TrackedDeviceType::GenericTracker { .. } => {
                     get_generic_tracker_pose(xr_data, session_data, self, origin)
                 }
-            };
+            }
+            .map(|mut pose| {
+                // A controller the cameras have lost sight of stops reporting a
+                // position, but it is still plugged in - SteamVR keeps reporting
+                // it as connected and merely out of range. Saying it vanished
+                // instead tells games there are no motion controllers at all,
+                // which some of them decide once and never revisit.
+                pose.bDeviceIsConnected = self.connected;
+                pose
+            });
 
             *pose_cache
         };
@@ -673,6 +682,43 @@ impl<C: openxr_data::Compositor> Input<C> {
                     )
                     .unwrap_or_default();
             }
+        }
+
+        // Games without an action manifest read their controller poses from
+        // here, so this is where to look when hands or a laser pointer don't
+        // follow the controllers. Once a second is enough to see whether the
+        // positions move with the hands or sit still.
+        static POSE_LOG_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if POSE_LOG_TICK
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(90)
+        {
+            let describe = |index: Option<vr::TrackedDeviceIndex_t>| match index
+                .and_then(|i| poses.get(i as usize))
+            {
+                Some(p) => {
+                    let m = &p.mDeviceToAbsoluteTracking.m;
+                    format!(
+                        "({:.3}, {:.3}, {:.3}) valid={} connected={} tracking={:?}",
+                        m[0][3],
+                        m[1][3],
+                        m[2][3],
+                        p.bPoseIsValid,
+                        p.bDeviceIsConnected,
+                        p.eTrackingResult
+                    )
+                }
+                None => "not requested".to_string(),
+            };
+
+            log::info!(
+                "legacy poses ({} requested, origin {:?}): hmd {} | left {} | right {}",
+                poses.len(),
+                origin.unwrap_or(session_data.current_origin),
+                describe(Some(vr::k_unTrackedDeviceIndex_Hmd)),
+                describe(devices.get_controller_index(Hand::Left)),
+                describe(devices.get_controller_index(Hand::Right)),
+            );
         }
     }
 

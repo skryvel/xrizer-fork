@@ -37,6 +37,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
+use std::time::Instant;
 
 new_key_type! {
     struct InputSourceKey;
@@ -62,6 +63,13 @@ pub struct Input<C: openxr_data::Compositor> {
     subaction_paths: SubactionPaths,
     events: Mutex<VecDeque<InputEvent>>,
     loading_actions: AtomicBool,
+    /// When the current session started, for the simple controller grace
+    /// window. Reset on every session restart, because the runtime reports the
+    /// simple profile again after each one.
+    profile_grace_start: Mutex<Instant>,
+    /// Set while we're sitting on a khr/simple_controller report, waiting for
+    /// the runtime to offer something better.
+    simple_profile_deferred: AtomicBool,
 }
 
 struct InputEvent {
@@ -135,7 +143,16 @@ impl<C: openxr_data::Compositor> Input<C> {
             subaction_paths,
             events: Mutex::default(),
             loading_actions: false.into(),
+            profile_grace_start: Mutex::new(Instant::now()),
+            simple_profile_deferred: false.into(),
         }
+    }
+
+    /// Whether the current session is still young enough to hold out for a
+    /// better interaction profile than khr/simple_controller.
+    fn in_simple_profile_grace(&self) -> bool {
+        let grace = crate::quirks::simple_profile_grace();
+        !grace.is_zero() && self.profile_grace_start.lock().unwrap().elapsed() < grace
     }
 
     fn get_subaction_path(&self, hand: Hand) -> xr::Path {
@@ -1628,7 +1645,9 @@ impl<C: openxr_data::Compositor> Input<C> {
 
             let profile_name = match profile_path {
                 xr::Path::NULL => {
-                    if let Some(controller) = controller.as_mut() {
+                    if let Some(controller) = controller.as_mut()
+                        && !crate::quirks::keep_controllers_connected()
+                    {
                         controller.connected = false;
                     }
                     "<null>".to_owned()
@@ -1656,6 +1675,29 @@ impl<C: openxr_data::Compositor> Input<C> {
                 fn keep_running(&self) -> bool {
                     self.data.is_none()
                 }
+            }
+
+            info!(
+                "{} interaction profile changed: {}",
+                self.openxr
+                    .instance
+                    .path_to_string(subaction_path)
+                    .unwrap_or_default(),
+                profile_name
+            );
+
+            // Runtimes report khr/simple_controller first and upgrade to the
+            // real profile a few seconds later. Creating the controller now
+            // means the game reads the simple profile's properties - render
+            // model "generic_controller", controller type "<unknown>" - and
+            // caches them, so hold off until the grace window expires.
+            if controller.is_none()
+                && profile_name == profiles::simple_controller::SimpleController::profile_path()
+                && self.in_simple_profile_grace()
+            {
+                self.simple_profile_deferred.store(true, Ordering::Relaxed);
+                debug!("holding off on connecting this controller: waiting for a real profile");
+                continue;
             }
 
             let mut data = Data {
@@ -1695,15 +1737,10 @@ impl<C: openxr_data::Compositor> Input<C> {
             };
 
             session_data.input_data.interaction_profile_changed();
+        }
 
-            info!(
-                "{} interaction profile changed: {}",
-                self.openxr
-                    .instance
-                    .path_to_string(self.get_subaction_path(hand))
-                    .unwrap(),
-                profile_name
-            )
+        if !devices_to_create.is_empty() {
+            self.simple_profile_deferred.store(false, Ordering::Relaxed);
         }
 
         for (device_type, profile_path, profile_data) in devices_to_create {
@@ -1724,6 +1761,15 @@ impl<C: openxr_data::Compositor> Input<C> {
     pub fn frame_start_update(&self) {
         tracy_span!();
         let data = self.openxr.session_data.get();
+
+        // The runtime never offered anything better than the simple profile,
+        // so stop waiting and connect the controller with what we have.
+        if self.simple_profile_deferred.load(Ordering::Relaxed) && !self.in_simple_profile_grace() {
+            self.simple_profile_deferred.store(false, Ordering::Relaxed);
+            debug!("simple controller grace expired - connecting controllers anyway");
+            self.interaction_profile_changed(&data);
+        }
+
         let devices = data.input_data.devices.read().unwrap();
 
         for device in devices.iter() {
@@ -1794,6 +1840,12 @@ impl<C: openxr_data::Compositor> Input<C> {
     pub fn post_session_restart(&self, data: &SessionData) {
         // This function is called while a write lock is called on the session, and as such should
         // not use self.openxr.session_data.get().
+
+        // The new session reports khr/simple_controller again before it
+        // settles, so the grace window starts over.
+        *self.profile_grace_start.lock().unwrap() = Instant::now();
+        self.simple_profile_deferred.store(false, Ordering::Relaxed);
+
         data.input_data
             .pose_data
             .set(PoseData::new(

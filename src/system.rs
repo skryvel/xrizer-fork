@@ -264,6 +264,17 @@ impl vr::IVRSystem026_Interface for System {
             )
             .unwrap();
 
+        // Games size their render target from this, so when the image looks
+        // soft the first question is whether the game asked for fewer pixels
+        // than the runtime recommends. Log both ends of that comparison.
+        log::info!(
+            "GetRecommendedRenderTargetSize: reporting {}x{} per eye (runtime max {}x{})",
+            views[0].recommended_image_rect_width,
+            views[0].recommended_image_rect_height,
+            views[0].max_image_rect_width,
+            views[0].max_image_rect_height,
+        );
+
         if !width.is_null() {
             unsafe { *width = views[0].recommended_image_rect_width };
         }
@@ -575,6 +586,20 @@ impl vr::IVRSystem026_Interface for System {
         size: u32,
         pose: *mut vr::TrackedDevicePose_t,
     ) -> bool {
+        // Keyboard events go out through IVRSystem, not IVROverlay, so drain
+        // them here. They come first: a game waiting on KeyboardDone is
+        // blocked until it arrives.
+        if let Some(overlay) = self.overlay.get()
+            && overlay.get_next_keyboard_event(size, event)
+        {
+            if !pose.is_null() {
+                unsafe {
+                    pose.write(Default::default());
+                }
+            }
+            return true;
+        }
+
         let Some(input) = self.input.get() else {
             return false;
         };

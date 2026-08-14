@@ -9,15 +9,28 @@ use crate::{
 use log::{debug, trace, warn};
 use openvr as vr;
 use openxr as xr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(super) struct LegacyState {
     packet_num: AtomicU32,
     got_state_this_frame: [AtomicBool; 2],
+    /// Device indices already reported as not being controllers, one bit each.
+    reported_invalid_indices: AtomicU64,
 }
 
 impl LegacyState {
+    /// Whether this index hasn't been reported as invalid before.
+    fn note_invalid_index(&self, index: vr::TrackedDeviceIndex_t) -> bool {
+        let Some(bit) = 1u64.checked_shl(index) else {
+            return true;
+        };
+        self.reported_invalid_indices
+            .fetch_or(bit, Ordering::Relaxed)
+            & bit
+            == 0
+    }
+
     pub fn on_action_sync(&self) {
         self.packet_num.fetch_add(1, Ordering::Relaxed);
         for state in &self.got_state_this_frame {
@@ -209,9 +222,13 @@ impl<C: openxr_data::Compositor> Input<C> {
         let actions = &legacy.actions;
 
         let Some(hand) = self.device_index_to_hand(device_index) else {
-            debug!(
-                "tried getting controller state, but device index {device_index} is invalid or not a controller!"
-            );
+            // Games poll every device they've been told about, every frame, so
+            // report each bad index once instead of filling the log with it.
+            if self.legacy_state.note_invalid_index(device_index) {
+                debug!(
+                    "tried getting controller state, but device index {device_index} is invalid or not a controller! (further reports for this index suppressed)"
+                );
+            }
             return false;
         };
 

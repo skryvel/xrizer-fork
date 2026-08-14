@@ -275,7 +275,74 @@ impl<C: Compositor> OpenXrData<C> {
         self.session_data.get().current_origin
     }
 
+    /// Place the seated zero pose at the user's head, once, for games using the
+    /// seated universe.
+    ///
+    /// OpenVR's seated origin is defined by ResetSeatedZeroPose - "the current
+    /// position and yaw of the HMD" - so a seated game expects the head to sit
+    /// near y=0 and puts its camera there. OpenXR's LOCAL space is wherever the
+    /// runtime last recentred, which on a headset set up standing is roughly
+    /// standing eye height, and the game then plants the player that far below
+    /// where it meant to. Nothing recentres it for us: games rarely call
+    /// ResetSeatedZeroPose, and there is no dashboard to do it by hand.
+    ///
+    /// Runs on the first frame the head can actually be located, so it lands
+    /// after tracking has settled rather than at session creation.
+    pub fn ensure_seated_zero(&self) {
+        if !crate::quirks::seated_zero_at_head() {
+            return;
+        }
+
+        {
+            let data = self.session_data.get();
+            if data.seated_zero_established
+                || data.current_origin != vr::ETrackingUniverseOrigin::Seated
+            {
+                return;
+            }
+
+            // Locating can fail or come back unset while tracking is still
+            // coming up; leave it for a later frame rather than pinning the
+            // zero pose to a garbage pose.
+            let Ok(location) = data
+                .view_space
+                .locate(&data.local_space_reference, self.display_time.get())
+            else {
+                return;
+            };
+            if !location.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            ) {
+                return;
+            }
+        }
+
+        // Position only by default: the height is what games get wrong, and
+        // pinning yaw here would make whatever direction the head faced during
+        // startup become the world's forward.
+        let yaw = crate::quirks::seated_zero_yaw();
+        self.reset_tracking_space_inner(vr::ETrackingUniverseOrigin::Seated, yaw);
+        self.session_data.0.write().unwrap().seated_zero_established = true;
+        info!(
+            "Placed the seated zero pose at the current head {}",
+            if yaw {
+                "pose, facing included"
+            } else {
+                "position"
+            }
+        );
+    }
+
     pub fn reset_tracking_space(&self, origin: vr::ETrackingUniverseOrigin) {
+        self.reset_tracking_space_inner(origin, true);
+    }
+
+    /// `include_yaw` recentres the direction the user is facing as well as their
+    /// position. That is what a game asking to reset the zero pose wants, since
+    /// the user chose the moment and is facing forward. It is wrong for a reset
+    /// we trigger ourselves during startup, where whichever way the head happens
+    /// to point becomes the world's forward.
+    fn reset_tracking_space_inner(&self, origin: vr::ETrackingUniverseOrigin, include_yaw: bool) {
         let mut guard = self.session_data.0.write().unwrap();
         let SessionData {
             session,
@@ -297,14 +364,19 @@ impl<C: Compositor> OpenXrData<C> {
                 .pose;
 
             // Only set the rotation around the y axis
-            let (twist, _) = swing_twist_decomposition(
-                Quat::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w),
-                Vec3::Y,
-            )
-            .unwrap_or_else(|| {
-                warn!("Couldn't decompose rotation - using identity");
-                (Quat::IDENTITY, Quat::IDENTITY)
-            });
+            let twist = if include_yaw {
+                swing_twist_decomposition(
+                    Quat::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w),
+                    Vec3::Y,
+                )
+                .unwrap_or_else(|| {
+                    warn!("Couldn't decompose rotation - using identity");
+                    (Quat::IDENTITY, Quat::IDENTITY)
+                })
+                .0
+            } else {
+                Quat::IDENTITY
+            };
 
             *adjusted_space = session
                 .create_reference_space(
@@ -448,6 +520,9 @@ pub struct SessionData {
     stage_space_reference: xr::Space,
     stage_space_adjusted: xr::Space,
     pub current_origin: vr::ETrackingUniverseOrigin,
+    /// Whether the seated zero pose has been placed at the user's head yet.
+    /// See OpenXrData::ensure_seated_zero.
+    seated_zero_established: bool,
 
     pub input_data: crate::input::InputSessionData,
     pub comp_data: crate::compositor::CompositorSessionData,
@@ -588,6 +663,7 @@ impl SessionData {
                 comp_data: Default::default(),
                 overlay_data: Default::default(),
                 current_origin,
+                seated_zero_established: false,
             },
             waiter,
             stream,

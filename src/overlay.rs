@@ -12,7 +12,10 @@ use slotmap::{Key, KeyData, SecondaryMap, SlotMap, new_key_type};
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, Mutex, RwLock};
-use std::{collections::HashMap, ops::Deref};
+use std::{
+    collections::{HashMap, VecDeque},
+    ops::Deref,
+};
 
 // OpenVR overlays are allowed to use ≥ 0
 pub const SKYBOX_Z_ORDER: i64 = -1;
@@ -30,6 +33,35 @@ pub struct OverlayMan {
     overlays: RwLock<SlotMap<OverlayKey, Overlay>>,
     key_to_overlay: RwLock<HashMap<CString, OverlayKey>>,
     skybox: RwLock<Vec<OverlayKey>>,
+    keyboard: Mutex<Keyboard>,
+}
+
+/// State for the OpenVR software keyboard.
+///
+/// xrizer draws no keyboard yet, so a request is answered right away with a
+/// preset string. Games that need text - Skyrim VR's character naming, for one
+/// - block forever otherwise, because they wait for the Done event before they
+/// let the player continue. The text comes from XRIZER_KEYBOARD_TEXT, or from
+/// the text the game seeded the field with.
+#[derive(Default)]
+struct Keyboard {
+    /// The text the game reads back with GetKeyboardText.
+    text: String,
+    events: VecDeque<(vr::EVREventType, vr::VREvent_Keyboard_t)>,
+}
+
+/// Text to answer a keyboard request with when the game seeded no text of its
+/// own. Env override: XRIZER_KEYBOARD_TEXT.
+fn keyboard_text(existing: &str) -> String {
+    if let Ok(text) = std::env::var("XRIZER_KEYBOARD_TEXT")
+        && !text.is_empty()
+    {
+        return text;
+    }
+    if !existing.is_empty() {
+        return existing.to_owned();
+    }
+    "Player".to_owned()
 }
 
 #[derive(derive_more::Deref)]
@@ -44,7 +76,119 @@ impl OverlayMan {
             overlays: Default::default(),
             key_to_overlay: Default::default(),
             skybox: Default::default(),
+            keyboard: Default::default(),
         }
+    }
+
+    /// Answers a keyboard request immediately with the preset text.
+    ///
+    /// The game receives one KeyboardCharInput event per character, then
+    /// KeyboardDone. Minimal mode games build their own buffer from the
+    /// character events, and the rest call GetKeyboardText after Done.
+    fn show_keyboard_impl(
+        &self,
+        overlay_handle: vr::VROverlayHandle_t,
+        flags: u32,
+        char_max: u32,
+        existing_text: *const c_char,
+        user_value: u64,
+    ) -> vr::EVROverlayError {
+        let existing = if existing_text.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(existing_text) }
+                .to_str()
+                .unwrap_or_default()
+        };
+
+        let mut text = keyboard_text(existing);
+        if char_max > 0 {
+            // char_max counts bytes, so cut on a character boundary below it.
+            while text.len() > char_max as usize - 1 {
+                text.pop();
+            }
+        }
+
+        debug!(
+            "keyboard requested (overlay {overlay_handle}, flags {flags:#x}, max {char_max}); \
+             answering with {text:?}"
+        );
+
+        let mut keyboard = self.keyboard.lock().unwrap();
+        keyboard.events.clear();
+
+        // cNewInput holds up to 7 bytes of UTF-8 plus a null, so one character
+        // always fits in a single event.
+        for ch in text.chars() {
+            let mut data = vr::VREvent_Keyboard_t {
+                uUserValue: user_value,
+                overlayHandle: overlay_handle,
+                ..Default::default()
+            };
+            let mut buf = [0u8; 4];
+            for (dst, src) in data
+                .cNewInput
+                .iter_mut()
+                .zip(ch.encode_utf8(&mut buf).as_bytes())
+            {
+                *dst = *src as c_char;
+            }
+            keyboard
+                .events
+                .push_back((vr::EVREventType::KeyboardCharInput, data));
+        }
+
+        keyboard.events.push_back((
+            vr::EVREventType::KeyboardDone,
+            vr::VREvent_Keyboard_t {
+                uUserValue: user_value,
+                overlayHandle: overlay_handle,
+                ..Default::default()
+            },
+        ));
+        keyboard.text = text;
+
+        vr::EVROverlayError::None
+    }
+
+    /// Writes the next pending keyboard event, if any. Called from
+    /// IVRSystem::PollNextEvent, which is where games look for these.
+    pub fn get_next_keyboard_event(&self, size: u32, out: *mut vr::VREvent_t) -> bool {
+        if out.is_null() {
+            return false;
+        }
+        const DATA_OFFSET: usize = std::mem::offset_of!(vr::VREvent_t, data);
+        // The oldest layout carries cNewInput and uUserValue but no
+        // overlayHandle, so that is the smallest event worth filling.
+        const MIN_DATA: usize = 16;
+
+        let mut keyboard = self.keyboard.lock().unwrap();
+        let Some((ty, data)) = keyboard.events.front().copied() else {
+            return false;
+        };
+        let Some(room) = (size as usize).checked_sub(DATA_OFFSET).filter(|r| *r >= MIN_DATA) else {
+            // Dropping the event hangs any game that waits for KeyboardDone,
+            // so leave it queued and say so once.
+            crate::warn_unimplemented!("keyboard events for this OpenVR version");
+            return false;
+        };
+        keyboard.events.pop_front();
+
+        // VREvent_t's size changes between OpenVR versions, so write through
+        // raw pointers rather than materialising a reference, and copy only as
+        // many data bytes as this version has room for.
+        let copied = room.min(std::mem::size_of::<vr::VREvent_Keyboard_t>());
+        unsafe {
+            (&raw mut (*out).eventType).write(ty as u32);
+            (&raw mut (*out).trackedDeviceIndex).write(vr::k_unTrackedDeviceIndexOther);
+            (&raw mut (*out).eventAgeSeconds).write(0.0);
+            std::ptr::copy_nonoverlapping(
+                &data as *const vr::VREvent_Keyboard_t as *const u8,
+                (&raw mut (*out).data) as *mut u8,
+                copied,
+            );
+        }
+        true
     }
 
     fn get_real_session_data(
@@ -863,47 +1007,61 @@ impl vr::IVROverlay028_Interface for OverlayMan {
         todo!()
     }
     fn SetKeyboardPositionForOverlay(&self, _: vr::VROverlayHandle_t, _: vr::HmdRect2_t) {
-        todo!()
+        // Nothing to place - the keyboard is never drawn.
+        crate::warn_unimplemented!("SetKeyboardPositionForOverlay");
     }
     fn SetKeyboardTransformAbsolute(
         &self,
         _: vr::ETrackingUniverseOrigin,
         _: *const vr::HmdMatrix34_t,
     ) {
-        todo!()
+        crate::warn_unimplemented!("SetKeyboardTransformAbsolute");
     }
     fn HideKeyboard(&self) {
-        crate::warn_unimplemented!("HideKeyboard");
+        let mut keyboard = self.keyboard.lock().unwrap();
+        keyboard.events.clear();
+        keyboard
+            .events
+            .push_back((vr::EVREventType::KeyboardClosed, Default::default()));
     }
-    fn GetKeyboardText(&self, _: *mut c_char, _: u32) -> u32 {
-        todo!()
+    fn GetKeyboardText(&self, text: *mut c_char, size: u32) -> u32 {
+        if text.is_null() || size == 0 {
+            return 0;
+        }
+        let keyboard = self.keyboard.lock().unwrap();
+        let bytes = keyboard.text.as_bytes();
+        // Leave room for the terminator.
+        let copied = bytes.len().min(size as usize - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr() as *const c_char, text, copied);
+            text.add(copied).write(0);
+        }
+        copied as u32 + 1
     }
     fn ShowKeyboardForOverlay(
         &self,
-        _: vr::VROverlayHandle_t,
+        handle: vr::VROverlayHandle_t,
         _: vr::EGamepadTextInputMode,
         _: vr::EGamepadTextInputLineMode,
-        _: u32,
-        _: *const c_char,
-        _: u32,
-        _: *const c_char,
-        _: u64,
+        flags: u32,
+        _description: *const c_char,
+        char_max: u32,
+        existing_text: *const c_char,
+        user_value: u64,
     ) -> vr::EVROverlayError {
-        crate::warn_unimplemented!("ShowKeyboardForOverlay");
-        vr::EVROverlayError::RequestFailed
+        self.show_keyboard_impl(handle, flags, char_max, existing_text, user_value)
     }
     fn ShowKeyboard(
         &self,
         _: vr::EGamepadTextInputMode,
         _: vr::EGamepadTextInputLineMode,
-        _: u32,
-        _: *const c_char,
-        _: u32,
-        _: *const c_char,
-        _: u64,
+        flags: u32,
+        _description: *const c_char,
+        char_max: u32,
+        existing_text: *const c_char,
+        user_value: u64,
     ) -> vr::EVROverlayError {
-        crate::warn_unimplemented!("ShowKeyboard");
-        vr::EVROverlayError::RequestFailed
+        self.show_keyboard_impl(0, flags, char_max, existing_text, user_value)
     }
     fn GetPrimaryDashboardDevice(&self) -> vr::TrackedDeviceIndex_t {
         todo!()
