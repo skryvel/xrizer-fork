@@ -1146,30 +1146,48 @@ impl<G: GraphicsBackend> FrameController<G> {
             info: create_info,
             initial_format,
         });
-        self.acquire_swapchain_image();
+        if !self.acquire_swapchain_image() {
+            self.should_render = false;
+        }
         self.eyes_submitted = Default::default();
     }
 
-    fn acquire_swapchain_image(&mut self) {
-        let swapchain = &mut self
-            .swapchain_data
-            .as_mut()
-            .expect("Can't acquire swapchain image with no swapchain!")
-            .swapchain;
+    /// Acquires and waits on the next swapchain image, returning false if the
+    /// runtime refused to give us one.
+    ///
+    /// WiVRn fails this with ERROR_RUNTIME_FAILURE when its stream drops -
+    /// alt-tabbing away from the game is enough to do it - and the failure is
+    /// usually transient. Skipping the frame lets the next one try again,
+    /// where panicking took the game down with us.
+    fn acquire_swapchain_image(&mut self) -> bool {
+        let Some(data) = self.swapchain_data.as_mut() else {
+            debug!("no swapchain - not acquiring an image");
+            return false;
+        };
 
-        self.image_index = swapchain
-            .acquire_image()
-            .expect("Failed to acquire swapchain image") as usize;
+        let index = match data.swapchain.acquire_image() {
+            Ok(index) => index,
+            Err(e) => {
+                warn!("Failed to acquire swapchain image ({e}) - skipping this frame");
+                return false;
+            }
+        };
 
         trace!("waiting image");
         {
             tracy_span!("wait swapchain image");
-            swapchain
-                .wait_image(xr::Duration::INFINITE)
-                .expect("Failed to wait for swapchain image");
+            if let Err(e) = data.swapchain.wait_image(xr::Duration::INFINITE) {
+                // Deliberately not released: an image that was never
+                // successfully waited on may not be released, so it is left
+                // for the runtime to reclaim.
+                warn!("Failed to wait for swapchain image ({e}) - skipping this frame");
+                return false;
+            }
         }
 
+        self.image_index = index as usize;
         self.image_acquired = true;
+        true
     }
 
     fn wait_frame(&mut self) -> (xr::Time, i64) {
@@ -1187,21 +1205,28 @@ impl<G: GraphicsBackend> FrameController<G> {
     fn begin_frame(&mut self) {
         if self.image_acquired {
             tracy_span!("release old swapchain image");
-            self.swapchain_data
-                .as_mut()
-                .expect("Image is acquired, yet we have no swapchain?")
-                .swapchain
-                .release_image()
-                .unwrap();
+            if let Some(data) = self.swapchain_data.as_mut()
+                && let Err(e) = data.swapchain.release_image()
+            {
+                warn!("Failed to release the previous swapchain image: {e}");
+            }
+            self.image_acquired = false;
         }
 
-        if self.swapchain_data.is_some() {
-            self.acquire_swapchain_image();
+        // No swapchain yet means the first submit has not happened; it is
+        // created there, so there is nothing to acquire and nothing is wrong.
+        if self.swapchain_data.is_some() && !self.acquire_swapchain_image() {
+            // Nothing to render into. wait_frame recomputes should_render
+            // every frame, so this only skips the current one.
+            self.should_render = false;
         }
 
         {
             tracy_span!("begin frame");
-            self.stream.begin().expect("Couldn't begin frame");
+            if let Err(e) = self.stream.begin() {
+                warn!("Couldn't begin frame ({e}) - skipping this frame");
+                self.should_render = false;
+            }
         }
         self.eyes_submitted = [None; 2];
         self.submitting_null = false;
@@ -1271,10 +1296,15 @@ impl<G: GraphicsBackend> FrameController<G> {
 
         trace!("submitted {eye:?}");
         if self.eyes_submitted.iter().all(|eye| eye.is_some()) {
-            let mut swapchain_data = self.swapchain_data.as_mut();
-            if let Some(data) = &mut swapchain_data {
+            // Only when we actually hold one - a failed acquire leaves the
+            // swapchain in place but with nothing to release.
+            if self.image_acquired
+                && let Some(data) = self.swapchain_data.as_mut()
+            {
                 trace!("releasing image");
-                data.swapchain.release_image().unwrap();
+                if let Err(e) = data.swapchain.release_image() {
+                    warn!("Failed to release swapchain image: {e}");
+                }
             }
             self.image_acquired = false;
         }
@@ -1368,9 +1398,12 @@ impl<G: GraphicsBackend> FrameController<G> {
             layers.extend(overlay_layers.iter().map(Deref::deref));
         }
 
-        self.stream
+        if let Err(e) = self
+            .stream
             .end(display_time, xr::EnvironmentBlendMode::OPAQUE, &layers)
-            .unwrap();
+        {
+            warn!("Failed to submit frame: {e}");
+        }
 
         trace!("frame submitted");
     }
@@ -1728,6 +1761,47 @@ mod tests {
         assert_eq!(f.submit(vr::EVREye::Left), None);
         let newer_width = get_swapchain_width();
         assert_eq!(newer_width, new_width);
+    }
+
+    #[test]
+    fn swapchain_acquire_failure_is_survivable() {
+        // WiVRn fails xrAcquireSwapchainImage with ERROR_RUNTIME_FAILURE when
+        // its stream drops, which alt-tabbing away from the game is enough to
+        // trigger. That used to panic and take the game down.
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+
+        fakexr::set_swapchain_acquire_failure(true);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+
+        {
+            let data = f.comp.openxr.session_data.get();
+            let lock = data.comp_data.0.lock().unwrap();
+            let DynFrameController::Fake(ctrl) = lock.as_ref().unwrap() else {
+                panic!("Frame controller was not set up or not faked!");
+            };
+            assert!(
+                !ctrl.image_acquired,
+                "no image should be held after a failed acquire"
+            );
+            assert!(!ctrl.should_render, "the frame should have been skipped");
+        }
+
+        // And the next frame recovers once the runtime is happy again.
+        fakexr::set_swapchain_acquire_failure(false);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        {
+            let data = f.comp.openxr.session_data.get();
+            let lock = data.comp_data.0.lock().unwrap();
+            let DynFrameController::Fake(ctrl) = lock.as_ref().unwrap() else {
+                panic!("Frame controller was not set up or not faked!");
+            };
+            assert!(ctrl.should_render, "rendering should resume");
+        }
     }
 
     #[test]
