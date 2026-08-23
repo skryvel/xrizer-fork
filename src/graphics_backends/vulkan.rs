@@ -213,6 +213,8 @@ impl GraphicsBackend for VulkanData {
                 (unsafe { &*texture }, None)
             };
 
+        let raw_format = vk::Format::from_raw(texture.m_nFormat as _);
+
         let data = self.real_data.as_ref().unwrap();
         let swapchain_image = data.images[image_index];
         let buf = data.bufs[2 * image_index + eye as usize];
@@ -273,7 +275,6 @@ impl GraphicsBackend for VulkanData {
                 extent,
             };
 
-            let raw_format = vk::Format::from_raw(texture.m_nFormat as _);
             let game_format = get_colorspace_corrected_format(raw_format, color_space);
 
             // A multisampled texture has to be resolved, and a resolve cannot
@@ -289,6 +290,15 @@ impl GraphicsBackend for VulkanData {
                     )
                 })
                 .flatten();
+
+            log_submit_path(
+                raw_format,
+                game_format,
+                data.format,
+                texture.m_nSampleCount,
+                color_space,
+                scratch.is_some(),
+            );
 
             if let Some(scratch) = scratch {
                 let scratch_res = vk::ImageSubresourceRange {
@@ -1288,6 +1298,48 @@ impl PipelineData {
             sampler,
         }
     }
+}
+
+/// Logs how a submitted texture is getting into the swapchain, once for each
+/// distinct configuration. Games change this at runtime (antialiasing
+/// settings, resolution changes), so it is keyed on the whole tuple rather
+/// than logged a single time.
+fn log_submit_path(
+    raw_format: vk::Format,
+    corrected_format: vk::Format,
+    swapchain_format: vk::Format,
+    sample_count: u32,
+    color_space: vr::EColorSpace,
+    resolving_via_scratch: bool,
+) {
+    /// (raw format, corrected format, swapchain format, samples, via scratch)
+    type PathKey = (i32, i32, i32, u32, bool);
+    static SEEN: LazyLock<Mutex<HashSet<PathKey>>> = LazyLock::new(Mutex::default);
+    let key = (
+        raw_format.as_raw(),
+        corrected_format.as_raw(),
+        swapchain_format.as_raw(),
+        sample_count,
+        resolving_via_scratch,
+    );
+    if !SEEN.lock().unwrap().insert(key) {
+        return;
+    }
+
+    let path = if resolving_via_scratch {
+        "resolve to staging image, then copy (no color conversion)"
+    } else if sample_count > 1 {
+        "resolve directly into swapchain (FORMAT MISMATCH - colors may be too bright)"
+    } else if swapchain_format != corrected_format {
+        "blit (applies color conversion - colors may be too bright)"
+    } else {
+        "copy (no color conversion)"
+    };
+
+    log::info!(
+        "Submitting {raw_format:?} x{sample_count} samples ({color_space:?}) -> \
+         swapchain {swapchain_format:?} [wanted {corrected_format:?}]: {path}"
+    );
 }
 
 #[inline]

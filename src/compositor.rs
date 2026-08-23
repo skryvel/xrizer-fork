@@ -1218,10 +1218,14 @@ impl<G: GraphicsBackend> FrameController<G> {
 
         backend.store_swapchain_images(images, create_info.format);
         log::info!(
-            "Created new swapchain: {}x{} per eye, format = {:?} - compare with the recommended size above",
+            "Created new swapchain: {}x{} per eye, format = {:?}, samples = {}, array_size = {} \
+             (requested format {:?}) - compare with the recommended size above",
             create_info.width,
             create_info.height,
-            create_info.format
+            G::to_nice_format(create_info.format),
+            create_info.sample_count,
+            create_info.array_size,
+            G::to_nice_format(initial_format)
         );
 
         (swapchain, initial_format)

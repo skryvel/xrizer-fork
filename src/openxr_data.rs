@@ -705,6 +705,16 @@ impl SessionData {
             })
             .swapchain_formats;
 
+        info!(
+            "Runtime supports {} swapchain formats: {:?}",
+            formats.len(),
+            formats
+                .iter()
+                .copied()
+                .map(G::to_nice_format)
+                .collect::<Vec<_>>()
+        );
+
         if !formats.contains(&info.format) {
             let new_format = formats[0];
             warn!(
