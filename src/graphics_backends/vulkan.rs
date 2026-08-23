@@ -15,6 +15,145 @@ struct RealSessionData {
     overlay_pipeline: Option<PipelineData>,
 }
 
+/// Grey staircase drawn instead of the game's image when XRIZER_TEST_PATTERN
+/// is set, to measure what the rest of the chain does to known values.
+///
+/// The bands are *stored byte values* in the swapchain, which is the whole
+/// point: they are produced by clearing a UNORM image and then copying it into
+/// the sRGB swapchain, and a copy reinterprets bits rather than converting
+/// them. So band `i` really is byte `PATTERN_BANDS[i]` on the wire. A pipeline
+/// that preserves sRGB shows exactly these values; one that applies an extra
+/// linear->sRGB encode shows 128 as ~188, 160 as ~206, and so on - the ramp
+/// bunches up against white and the dark end lifts.
+mod test_pattern {
+    /// Evenly spaced stored values. Evenly spaced is deliberate: correct sRGB
+    /// handling renders this as a visually even ramp, and an extra encode
+    /// makes it visibly top-heavy even without a side-by-side reference.
+    pub const BANDS: [u8; 9] = [0, 32, 64, 96, 128, 160, 192, 224, 255];
+
+    pub fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("XRIZER_TEST_PATTERN")
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    v == "1" || v == "true"
+                })
+                .unwrap_or(false)
+        })
+    }
+}
+
+/// Reads a small block of the texture the game submits straight back to the
+/// CPU and logs the raw bytes, so "is the game handing us a bright image?" can
+/// be answered with numbers instead of an impression of a headset panel.
+///
+/// The values logged are the bytes as the game wrote them, before anything
+/// downstream touches them, so they can be compared directly against the same
+/// pixels in a desktop screenshot.
+mod pixel_sample {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Roughly every five seconds at 90Hz. Each sample reads the whole eye
+    /// image back and stalls the queue, so this is deliberately infrequent.
+    const INTERVAL: u64 = 450;
+
+    /// Distribution of one channel across the whole submitted image. The
+    /// percentiles are the point: a game rendering a normal scene puts p1 near
+    /// 0 and p99 near 255, because real frames contain something near black and
+    /// something near white. A washed out source shows it as a lifted floor -
+    /// p1 well above 0 - and that needs no reference image to interpret.
+    pub struct Stats {
+        pub min: u8,
+        pub p1: u8,
+        pub p50: u8,
+        pub p99: u8,
+        pub max: u8,
+        pub mean: f64,
+    }
+
+    impl std::fmt::Debug for Stats {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "min {} p1 {} median {} p99 {} max {} mean {:.1}",
+                self.min, self.p1, self.p50, self.p99, self.max, self.mean
+            )
+        }
+    }
+
+    /// Builds Stats from a 256-bin histogram.
+    pub fn stats(hist: &[u64; 256], total: u64) -> Stats {
+        let at = |frac: f64| -> u8 {
+            let target = (total as f64 * frac) as u64;
+            let mut seen = 0u64;
+            for (v, count) in hist.iter().enumerate() {
+                seen += count;
+                if seen >= target {
+                    return v as u8;
+                }
+            }
+            255
+        };
+        let sum: u64 = hist
+            .iter()
+            .enumerate()
+            .map(|(v, c)| v as u64 * c)
+            .sum();
+        Stats {
+            min: hist.iter().position(|c| *c > 0).unwrap_or(0) as u8,
+            p1: at(0.01),
+            p50: at(0.50),
+            p99: at(0.99),
+            max: hist.iter().rposition(|c| *c > 0).unwrap_or(0) as u8,
+            mean: sum as f64 / total.max(1) as f64,
+        }
+    }
+
+    pub fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("XRIZER_SAMPLE_PIXELS")
+                .map(|v| {
+                    let v = v.trim().to_ascii_lowercase();
+                    v == "1" || v == "true"
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// The readback assumes four bytes per pixel with alpha last, so anything
+    /// else has to be turned away rather than silently misread.
+    pub fn is_supported_format(format: ash::vk::Format) -> bool {
+        matches!(
+            format,
+            ash::vk::Format::R8G8B8A8_UNORM
+                | ash::vk::Format::R8G8B8A8_SRGB
+                | ash::vk::Format::B8G8R8A8_UNORM
+                | ash::vk::Format::B8G8R8A8_SRGB
+        )
+    }
+
+    pub fn warn_unsupported_once(format: ash::vk::Format) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!("XRIZER_SAMPLE_PIXELS cannot read back {format:?} - only 8-bit RGBA/BGRA");
+        });
+    }
+
+    pub fn due() -> bool {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        COUNT.fetch_add(1, Ordering::Relaxed).is_multiple_of(INTERVAL)
+    }
+}
+
+/// Host-visible staging buffer for pixel_sample readback.
+struct SampleBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: vk::DeviceSize,
+}
+
 /// Single-sample staging image used to resolve a multisampled game texture
 /// before it is copied into the swapchain.
 ///
@@ -50,6 +189,11 @@ pub struct VulkanData {
     /// per eye: each eye is recorded and submitted in its own command buffer
     /// with no synchronisation between them, so they must not share storage.
     resolve_scratch: Mutex<Option<ResolveScratch>>,
+    /// One array layer per band of the XRIZER_TEST_PATTERN staircase. Unused
+    /// unless the pattern is turned on.
+    pattern_image: Mutex<Option<ResolveScratch>>,
+    /// Readback staging for XRIZER_SAMPLE_PIXELS. Unused unless it is set.
+    sample_buffer: Mutex<Option<SampleBuffer>>,
 }
 
 impl Drop for VulkanData {
@@ -59,10 +203,18 @@ impl Drop for VulkanData {
         }
         // Must happen before a temporary session destroys the device below.
         self.stage.take();
-        if let Some(scratch) = self.resolve_scratch.lock().unwrap().take() {
+        for cache in [&self.resolve_scratch, &self.pattern_image] {
+            if let Some(scratch) = cache.lock().unwrap().take() {
+                unsafe {
+                    self.device.destroy_image(scratch.image, None);
+                    self.device.free_memory(scratch.memory, None);
+                }
+            }
+        }
+        if let Some(sample) = self.sample_buffer.lock().unwrap().take() {
             unsafe {
-                self.device.destroy_image(scratch.image, None);
-                self.device.free_memory(scratch.memory, None);
+                self.device.destroy_buffer(sample.buffer, None);
+                self.device.free_memory(sample.memory, None);
             }
         }
         match &self.real_data {
@@ -214,6 +366,14 @@ impl GraphicsBackend for VulkanData {
             };
 
         let raw_format = vk::Format::from_raw(texture.m_nFormat as _);
+        // Multisampled images cannot be copied to a buffer, and the resolve
+        // happens later in the command buffer, so only plain textures can be
+        // sampled here.
+        let sampling = pixel_sample::enabled()
+            && texture.m_nSampleCount <= 1
+            && eye == vr::EVREye::Left
+            && pixel_sample::due();
+        let sampled: std::cell::Cell<Option<(u32, u32)>> = std::cell::Cell::new(None);
 
         let data = self.real_data.as_ref().unwrap();
         let swapchain_image = data.images[image_index];
@@ -275,11 +435,17 @@ impl GraphicsBackend for VulkanData {
                 extent,
             };
 
+            // Replaces the game's image entirely, but still has to leave the
+            // swapchain image in the layout the barrier below expects, so it
+            // sits in the chain rather than returning early.
+            let drew_pattern = test_pattern::enabled()
+                && self.draw_test_pattern(buf, swapchain_image, eye, extent);
+
             let game_format = get_colorspace_corrected_format(raw_format, color_space);
 
             // A multisampled texture has to be resolved, and a resolve cannot
             // convert formats - see ResolveScratch for why that matters here.
-            let scratch = (texture.m_nSampleCount > 1)
+            let scratch = (!drew_pattern && texture.m_nSampleCount > 1)
                 .then(|| {
                     self.owned_image(
                         &self.resolve_scratch,
@@ -291,16 +457,22 @@ impl GraphicsBackend for VulkanData {
                 })
                 .flatten();
 
-            log_submit_path(
-                raw_format,
-                game_format,
-                data.format,
-                texture.m_nSampleCount,
-                color_space,
-                scratch.is_some(),
-            );
+            if drew_pattern {
+                log_test_pattern_once();
+            } else {
+                log_submit_path(
+                    raw_format,
+                    game_format,
+                    data.format,
+                    texture.m_nSampleCount,
+                    color_space,
+                    scratch.is_some(),
+                );
+            }
 
-            if let Some(scratch) = scratch {
+            if drew_pattern {
+                // Nothing else to write - the pattern is already in place.
+            } else if let Some(scratch) = scratch {
                 let scratch_res = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -421,6 +593,12 @@ impl GraphicsBackend for VulkanData {
                 );
             }
 
+            if sampling {
+                sampled.set(
+                    self.record_pixel_sample(buf, game_image, game_layer, offset, extent, raw_format),
+                );
+            }
+
             // transition swapchain image back to OPTIMAL
             self.device.cmd_pipeline_barrier(
                 buf,
@@ -440,6 +618,10 @@ impl GraphicsBackend for VulkanData {
                 }],
             );
         });
+
+        if let Some((w, h)) = sampled.get() {
+            self.log_pixel_sample(raw_format, w, h, eye);
+        }
 
         xr::Extent2Di {
             width: extent.width as _,
@@ -796,6 +978,333 @@ impl GraphicsBackend for VulkanData {
     }
 }
 impl VulkanData {
+    /// Returns a host-visible buffer of at least `size` bytes, creating it if
+    /// the cached one is too small.
+    fn readback_buffer(&self, size: vk::DeviceSize) -> Option<vk::Buffer> {
+        let mut cached = self.sample_buffer.lock().unwrap();
+        if let Some(existing) = cached.as_ref()
+            && existing.size >= size
+        {
+            return Some(existing.buffer);
+        }
+
+        if let Some(old) = cached.take() {
+            unsafe {
+                self.device.device_wait_idle().unwrap();
+                self.device.destroy_buffer(old.buffer, None);
+                self.device.free_memory(old.memory, None);
+            }
+        }
+
+        let buffer = unsafe {
+            self.device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+        }
+        .inspect_err(|e| warn!("Couldn't create pixel readback buffer: {e}"))
+        .ok()?;
+
+        let memory = (|| unsafe {
+            let reqs = self.device.get_buffer_memory_requirements(buffer);
+            let props = self
+                .instance
+                .get_physical_device_memory_properties(self.physical_device);
+            let wanted =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let mem_type = (0..props.memory_type_count).find(|i| {
+                (reqs.memory_type_bits & (1 << i)) != 0
+                    && props.memory_types[*i as usize]
+                        .property_flags
+                        .contains(wanted)
+            })?;
+            let mem = self
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(reqs.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+                .ok()?;
+            match self.device.bind_buffer_memory(buffer, mem, 0) {
+                Ok(()) => Some(mem),
+                Err(_) => {
+                    self.device.free_memory(mem, None);
+                    None
+                }
+            }
+        })();
+
+        let Some(memory) = memory else {
+            warn!("Couldn't allocate host-visible memory for pixel readback");
+            unsafe { self.device.destroy_buffer(buffer, None) };
+            return None;
+        };
+
+        *cached = Some(SampleBuffer {
+            buffer,
+            memory,
+            size,
+        });
+        Some(buffer)
+    }
+
+    /// Records a copy of a small centred block of the game's texture into the
+    /// readback buffer. Returns the block size actually copied, or None if the
+    /// sample could not be set up.
+    fn record_pixel_sample(
+        &self,
+        buf: vk::CommandBuffer,
+        game_image: vk::Image,
+        game_layer: u32,
+        offset: vk::Offset3D,
+        extent: vk::Extent3D,
+        format: vk::Format,
+    ) -> Option<(u32, u32)> {
+        if !pixel_sample::is_supported_format(format) {
+            pixel_sample::warn_unsupported_once(format);
+            return None;
+        }
+        let (w, h) = (extent.width, extent.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let buffer = self.readback_buffer((w as vk::DeviceSize) * (h as vk::DeviceSize) * 4)?;
+
+        unsafe {
+            self.device.cmd_copy_image_to_buffer(
+                buf,
+                game_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                buffer,
+                &[vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: game_layer,
+                        layer_count: 1,
+                    },
+                    image_offset: offset,
+                    image_extent: extent,
+                }],
+            );
+        }
+        Some((w, h))
+    }
+
+    /// Waits for the submitted work, then reads the sampled block back and
+    /// logs it. Must only be called after the command buffer holding the
+    /// matching record_pixel_sample has been submitted.
+    fn log_pixel_sample(&self, format: vk::Format, w: u32, h: u32, eye: vr::EVREye) {
+        let cached = self.sample_buffer.lock().unwrap();
+        let Some(sample) = cached.as_ref() else {
+            return;
+        };
+
+        // record_commands submits without a fence, so this is what makes the
+        // copy visible to the host.
+        unsafe { self.device.device_wait_idle() }
+            .inspect_err(|e| warn!("Pixel sample wait failed: {e}"))
+            .ok();
+
+        let count = w as usize * h as usize;
+        let ptr = match unsafe {
+            self.device.map_memory(
+                sample.memory,
+                0,
+                (count * 4) as vk::DeviceSize,
+                vk::MemoryMapFlags::empty(),
+            )
+        } {
+            Ok(ptr) => ptr.cast::<u8>(),
+            Err(e) => {
+                warn!("Couldn't map pixel readback buffer: {e}");
+                return;
+            }
+        };
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, count * 4) };
+
+        // Which byte holds which channel. Both orderings put alpha last.
+        let (ri, gi, bi) = match format {
+            vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => (2, 1, 0),
+            _ => (0, 1, 2),
+        };
+
+        let mut hists = [[0u64; 256]; 4];
+        for px in bytes.as_chunks::<4>().0 {
+            for (c, idx) in [ri, gi, bi, 3].into_iter().enumerate() {
+                hists[c][px[idx] as usize] += 1;
+            }
+        }
+
+        unsafe { self.device.unmap_memory(sample.memory) };
+
+        let total = count as u64;
+        let [r, g, b, a] = hists.each_ref().map(|h| pixel_sample::stats(h, total));
+        log::info!(
+            "Pixel sample {eye:?}, whole {w}x{h} {format:?} image:\n  \
+             R: {r:?}\n  G: {g:?}\n  B: {b:?}\n  A: {a:?}"
+        );
+    }
+
+    /// Draws the XRIZER_TEST_PATTERN staircase into `swapchain_image` for one    /// Draws the XRIZER_TEST_PATTERN staircase into `swapchain_image` for one
+    /// eye. Returns false if the pattern image could not be made, in which case
+    /// the caller should fall back to the game's image.
+    ///
+    /// Each band is a cleared array layer of a UNORM image copied into the
+    /// swapchain. A clear on a UNORM format stores `value/255` back as exactly
+    /// `value`, and the copy moves those bytes without converting them, so the
+    /// band really does land on the wire as the byte we asked for.
+    fn draw_test_pattern(
+        &self,
+        buf: vk::CommandBuffer,
+        swapchain_image: vk::Image,
+        eye: vr::EVREye,
+        extent: vk::Extent3D,
+    ) -> bool {
+        let bands = test_pattern::BANDS.len() as u32;
+        let band_width = extent.width / bands;
+        // Top half is drawn with alpha 255, bottom half with alpha 0, same grey
+        // values. If anything downstream misreads alpha, the two halves stop
+        // matching and it is visible without a second run to compare against.
+        let top = extent.height / 2;
+        if band_width == 0 || top == 0 {
+            return false;
+        }
+        let band_extent = vk::Extent3D {
+            width: band_width,
+            height: extent.height,
+            depth: 1,
+        };
+
+        // Greyscale, so the swapchain's component order does not matter and a
+        // single RGBA image works for both RGBA and BGRA swapchains.
+        let Some(pattern) = self.owned_image(
+            &self.pattern_image,
+            vk::Format::R8G8B8A8_UNORM,
+            band_extent,
+            bands * 2,
+            "test pattern",
+        ) else {
+            return false;
+        };
+
+        let all_bands = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: bands * 2,
+        };
+
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                buf,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier {
+                    src_access_mask: vk::AccessFlags::empty(),
+                    dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    old_layout: vk::ImageLayout::UNDEFINED,
+                    new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    image: pattern,
+                    subresource_range: all_bands,
+                    ..Default::default()
+                }],
+            );
+
+            for (i, value) in test_pattern::BANDS.iter().enumerate() {
+                let v = *value as f32 / 255.0;
+                for (half, alpha) in [(0, 1.0), (bands, 0.0)] {
+                    self.device.cmd_clear_color_image(
+                        buf,
+                        pattern,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue {
+                            float32: [v, v, v, alpha],
+                        },
+                        &[vk::ImageSubresourceRange {
+                            base_array_layer: half + i as u32,
+                            layer_count: 1,
+                            ..all_bands
+                        }],
+                    );
+                }
+            }
+
+            self.device.cmd_pipeline_barrier(
+                buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier {
+                    src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                    dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                    old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image: pattern,
+                    subresource_range: all_bands,
+                    ..Default::default()
+                }],
+            );
+
+            let regions: Vec<vk::ImageCopy> = (0..bands)
+                .flat_map(|i| {
+                    // (source layer, destination row, rows) for each half.
+                    [(i, 0, top), (bands + i, top, extent.height - top)].map(
+                        |(layer, y, rows)| vk::ImageCopy {
+                            src_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: layer,
+                                layer_count: 1,
+                            },
+                            src_offset: vk::Offset3D::default(),
+                            dst_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: eye as u32,
+                                layer_count: 1,
+                            },
+                            dst_offset: vk::Offset3D {
+                                x: (i * band_width) as i32,
+                                y: y as i32,
+                                z: 0,
+                            },
+                            extent: vk::Extent3D {
+                                width: band_width,
+                                height: rows,
+                                depth: 1,
+                            },
+                        },
+                    )
+                })
+                .collect();
+
+            self.device.cmd_copy_image(
+                buf,
+                pattern,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                swapchain_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &regions,
+            );
+        }
+        true
+    }
+
     /// Returns a single-sample image we own, matching `format` at `extent` with
     /// `layers` array layers, creating (or recreating) it if the one in `cache`
     /// does not match. Returns None if allocation fails, in which case the
@@ -943,6 +1452,8 @@ impl VulkanData {
             stage: None,
             stage_failed: false,
             resolve_scratch: Default::default(),
+            pattern_image: Default::default(),
+            sample_buffer: Default::default(),
         }
     }
 
@@ -1026,6 +1537,8 @@ impl VulkanData {
             stage: None,
             stage_failed: false,
             resolve_scratch: Default::default(),
+            pattern_image: Default::default(),
+            sample_buffer: Default::default(),
         }
     }
 }
@@ -1298,6 +1811,20 @@ impl PipelineData {
             sampler,
         }
     }
+}
+
+/// Announces the test pattern once, loudly, so a log from a patterned run is
+/// never mistaken for a normal one.
+fn log_test_pattern_once() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        log::warn!(
+            "XRIZER_TEST_PATTERN is set: replacing the game's image with a grey \
+             staircase of stored values {:?}. Top half has alpha 255, bottom half \
+             alpha 0. Unset it to see the game again.",
+            test_pattern::BANDS
+        );
+    });
 }
 
 /// Logs how a submitted texture is getting into the swapchain, once for each
