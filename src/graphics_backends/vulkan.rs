@@ -15,6 +15,27 @@ struct RealSessionData {
     overlay_pipeline: Option<PipelineData>,
 }
 
+/// Single-sample staging image used to resolve a multisampled game texture
+/// before it is copied into the swapchain.
+///
+/// vkCmdResolveImage requires the source and destination to have the *same*
+/// format (VUID-vkCmdResolveImage-srcImage-01386) and the destination to be
+/// single sampled (VUID-vkCmdResolveImage-dstImage-00259). The swapchain is
+/// neither: it is the sRGB sibling of the game's format, because that is what
+/// makes the runtime interpret the game's already gamma-encoded bits
+/// correctly. Resolving straight into it is undefined behaviour, and in
+/// practice drivers apply an extra linear->sRGB encode, which washes the image
+/// out. So resolve into this image, which matches the game's format exactly,
+/// and then do a plain copy into the swapchain - a copy only requires
+/// size-compatible formats and reinterprets the bits without conversion,
+/// exactly like the non-multisampled path.
+struct ResolveScratch {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    format: vk::Format,
+    extent: vk::Extent3D,
+}
+
 pub struct VulkanData {
     _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -25,6 +46,10 @@ pub struct VulkanData {
     real_data: Option<RealSessionData>,
     stage: Option<super::vulkan_stage::StageRenderer>,
     stage_failed: bool,
+    /// Lazily created on the first multisampled submit. Two array layers, one
+    /// per eye: each eye is recorded and submitted in its own command buffer
+    /// with no synchronisation between them, so they must not share storage.
+    resolve_scratch: Mutex<Option<ResolveScratch>>,
 }
 
 impl Drop for VulkanData {
@@ -34,6 +59,12 @@ impl Drop for VulkanData {
         }
         // Must happen before a temporary session destroys the device below.
         self.stage.take();
+        if let Some(scratch) = self.resolve_scratch.lock().unwrap().take() {
+            unsafe {
+                self.device.destroy_image(scratch.image, None);
+                self.device.free_memory(scratch.memory, None);
+            }
+        }
         match &self.real_data {
             // Temporary session - we created these handles, so let's destroy them
             None => unsafe {
@@ -153,7 +184,10 @@ impl GraphicsBackend for VulkanData {
                 color_space,
             )
             .as_raw() as _,
-            sample_count: texture.m_nSampleCount,
+            // We only ever transfer into the swapchain, never render to it, so
+            // it must be single sampled: a resolve requires a single sampled
+            // destination, and a copy requires the sample counts to match.
+            sample_count: 1,
             width: extent.width,
             height: extent.height,
             face_count: 1,
@@ -239,11 +273,99 @@ impl GraphicsBackend for VulkanData {
                 extent,
             };
 
-            let game_format = get_colorspace_corrected_format(
-                vk::Format::from_raw(texture.m_nFormat as _),
-                color_space,
-            );
-            if texture.m_nSampleCount > 1 {
+            let raw_format = vk::Format::from_raw(texture.m_nFormat as _);
+            let game_format = get_colorspace_corrected_format(raw_format, color_space);
+
+            // A multisampled texture has to be resolved, and a resolve cannot
+            // convert formats - see ResolveScratch for why that matters here.
+            let scratch = (texture.m_nSampleCount > 1)
+                .then(|| {
+                    self.owned_image(
+                        &self.resolve_scratch,
+                        raw_format,
+                        extent,
+                        2,
+                        "MSAA resolve",
+                    )
+                })
+                .flatten();
+
+            if let Some(scratch) = scratch {
+                let scratch_res = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: eye as u32,
+                    layer_count: 1,
+                };
+
+                // Contents are fully overwritten by the resolve, so the
+                // previous frame's data does not need preserving.
+                self.device.cmd_pipeline_barrier(
+                    buf,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::empty(),
+                        dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        old_layout: vk::ImageLayout::UNDEFINED,
+                        new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        image: scratch,
+                        subresource_range: scratch_res,
+                        ..Default::default()
+                    }],
+                );
+
+                self.device.cmd_resolve_image(
+                    buf,
+                    game_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    scratch,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[copy],
+                );
+
+                self.device.cmd_pipeline_barrier(
+                    buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        dst_access_mask: vk::AccessFlags::TRANSFER_READ,
+                        old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        new_layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        image: scratch,
+                        subresource_range: scratch_res,
+                        ..Default::default()
+                    }],
+                );
+
+                // Reinterprets the bits rather than converting them, which is
+                // what we want: the game's texels are already gamma encoded.
+                self.device.cmd_copy_image(
+                    buf,
+                    scratch,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    swapchain_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::ImageCopy {
+                        src_subresource: copy.dst_subresource,
+                        src_offset: vk::Offset3D::default(),
+                        dst_subresource: copy.dst_subresource,
+                        dst_offset: vk::Offset3D::default(),
+                        extent,
+                    }],
+                );
+            } else if texture.m_nSampleCount > 1 {
+                // Couldn't get a staging image, so resolve straight into the
+                // swapchain. Out of spec when the formats differ, but a picture
+                // with the wrong gamma beats no picture at all.
                 self.device.cmd_resolve_image(
                     buf,
                     game_image,
@@ -664,6 +786,101 @@ impl GraphicsBackend for VulkanData {
     }
 }
 impl VulkanData {
+    /// Returns a single-sample image we own, matching `format` at `extent` with
+    /// `layers` array layers, creating (or recreating) it if the one in `cache`
+    /// does not match. Returns None if allocation fails, in which case the
+    /// caller must fall back to something that does not need it.
+    fn owned_image(
+        &self,
+        cache: &Mutex<Option<ResolveScratch>>,
+        format: vk::Format,
+        extent: vk::Extent3D,
+        layers: u32,
+        label: &str,
+    ) -> Option<vk::Image> {
+        let mut cached = cache.lock().unwrap();
+        if let Some(scratch) = cached.as_ref()
+            && scratch.format == format
+            && scratch.extent == extent
+        {
+            return Some(scratch.image);
+        }
+
+        if let Some(old) = cached.take() {
+            unsafe {
+                self.device.device_wait_idle().unwrap();
+                self.device.destroy_image(old.image, None);
+                self.device.free_memory(old.memory, None);
+            }
+        }
+
+        let image = unsafe {
+            self.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(extent)
+                    .mip_levels(1)
+                    .array_layers(layers)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+        }
+        .inspect_err(|e| warn!("Couldn't create {label} image ({format:?}): {e}"))
+        .ok()?;
+
+        let memory = (|| unsafe {
+            let reqs = self.device.get_image_memory_requirements(image);
+            let props = self
+                .instance
+                .get_physical_device_memory_properties(self.physical_device);
+            let mem_type = (0..props.memory_type_count).find(|i| {
+                (reqs.memory_type_bits & (1 << i)) != 0
+                    && props.memory_types[*i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })?;
+            let mem = self
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(reqs.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+                .ok()?;
+            match self.device.bind_image_memory(image, mem, 0) {
+                Ok(()) => Some(mem),
+                Err(_) => {
+                    self.device.free_memory(mem, None);
+                    None
+                }
+            }
+        })();
+
+        let Some(memory) = memory else {
+            warn!("Couldn't allocate memory for {label} image");
+            unsafe { self.device.destroy_image(image, None) };
+            return None;
+        };
+
+        log::info!(
+            "Created {label} image: {}x{} x{layers} layers, format = {format:?}",
+            extent.width,
+            extent.height
+        );
+        *cached = Some(ResolveScratch {
+            image,
+            memory,
+            format,
+            extent,
+        });
+        Some(image)
+    }
+
     pub fn record_commands(&self, buf: vk::CommandBuffer, cmds: impl FnOnce()) {
         unsafe {
             self.device
@@ -715,6 +932,7 @@ impl VulkanData {
             real_data: Default::default(),
             stage: None,
             stage_failed: false,
+            resolve_scratch: Default::default(),
         }
     }
 
@@ -797,6 +1015,7 @@ impl VulkanData {
             real_data: Default::default(),
             stage: None,
             stage_failed: false,
+            resolve_scratch: Default::default(),
         }
     }
 }
