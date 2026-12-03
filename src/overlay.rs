@@ -217,6 +217,24 @@ impl OverlayMan {
                     orientation: xr::Quaternionf::IDENTITY,
                 });
 
+            // Drop this overlay rather than the whole frame.
+            //
+            // xrEndFrame validates every layer and rejects the call outright if
+            // any one of them is bad, so a single overlay with a NaN transform
+            // takes down every other layer with it - the scene included. An
+            // application that computes a transform from an untracked device
+            // hands us NaN as a matter of course, so this is not a rare case,
+            // and losing one overlay is always better than losing the frame.
+            if !pose_is_valid(&pose) {
+                crate::warn_once!(
+                    "Overlay {:?} has an invalid transform ({:?}); skipping it. \
+                     Later frames are unaffected.",
+                    overlay.name,
+                    pose.position
+                );
+                continue;
+            }
+
             macro_rules! layer_init {
                 ($ty:ident) => {{
                     $ty::new()
@@ -255,13 +273,28 @@ impl OverlayMan {
             match overlay.kind {
                 OverlayKind::Quad => {
                     use xr::CompositionLayerQuad;
-                    let layer = layer_init!(CompositionLayerQuad)
-                        .pose(pose)
-                        .size(xr::Extent2Df {
-                            width: overlay.width,
-                            height: rect.extent.height as f32 * overlay.width
-                                / rect.extent.width as f32,
-                        });
+                    let size = xr::Extent2Df {
+                        width: overlay.width,
+                        height: rect.extent.height as f32 * overlay.width
+                            / rect.extent.width as f32,
+                    };
+                    // A zero-width texture makes the height infinite, and a
+                    // zero width makes the quad degenerate. Same reasoning as
+                    // the pose check: skip the layer, keep the frame.
+                    if !(size.width.is_finite()
+                        && size.height.is_finite()
+                        && size.width > 0.0
+                        && size.height > 0.0)
+                    {
+                        crate::warn_once!(
+                            "Overlay {:?} has a degenerate size ({}x{}); skipping it.",
+                            overlay.name,
+                            size.width,
+                            size.height
+                        );
+                        continue;
+                    }
+                    let layer = layer_init!(CompositionLayerQuad).pose(pose).size(size);
 
                     let layer = lifetime_extend!(CompositionLayerQuad, layer);
                     let mut layer = OverlayLayer::from(OverlayLayerInner::Quad(layer));
@@ -339,6 +372,25 @@ impl OverlayMan {
         // TODO: go through overlay handles and grab the next event.
         None
     }
+}
+
+/// Whether a pose is one the runtime will accept.
+///
+/// OpenXR requires every component to be a real number and the orientation to
+/// be normalized, and `xrEndFrame` fails the entire submission otherwise.
+fn pose_is_valid(pose: &xr::Posef) -> bool {
+    let p = pose.position;
+    let o = pose.orientation;
+    if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+        return false;
+    }
+    if !(o.x.is_finite() && o.y.is_finite() && o.z.is_finite() && o.w.is_finite()) {
+        return false;
+    }
+    // A zero quaternion is finite but cannot be normalized, so the runtime
+    // rejects it too.
+    let length_sq = o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w;
+    length_sq > f32::EPSILON
 }
 
 pub struct OverlayLayer<'a, G: xr::Graphics> {
@@ -470,6 +522,12 @@ struct Overlay {
     name: CString,
     /// Only allowed to be Some if KHR_composition_layer_color_scale_bias is active
     alpha: Option<f32>,
+    /// Tint, recorded so the getter can answer but never applied: an OpenXR
+    /// composition layer has no colour multiplier without
+    /// KHR_composition_layer_color_scale_bias. Applications set it and read it
+    /// back to decide what to draw, so reporting it honestly matters even while
+    /// the compositing side is missing.
+    color: [f32; 3],
     width: f32,
     visible: bool,
     kind: OverlayKind,
@@ -486,6 +544,7 @@ impl Overlay {
             key,
             name,
             alpha: None,
+            color: [1.0; 3],
             width: 1.0,
             visible: false,
             kind: OverlayKind::Quad,
@@ -584,11 +643,26 @@ impl Overlay {
                 }
                 &mut data.swapchain
             };
-            let idx = swapchain.acquire_image().unwrap();
-            swapchain.wait_image(xr::Duration::INFINITE).unwrap();
+            // The runtime can lose the session between the application setting a
+            // texture and us acquiring an image - the headset sleeping is enough.
+            // Panicking here takes the application down over something it can do
+            // nothing about and which resolves itself when the session is
+            // recreated, so report it and let the caller skip this overlay.
+            let idx = swapchain.acquire_image().map_err(|e| {
+                crate::warn_once!("Couldn't acquire an overlay swapchain image: {}", e);
+                vr::EVROverlayError::InvalidHandle
+            })?;
+            swapchain.wait_image(xr::Duration::INFINITE).map_err(|e| {
+                crate::warn_once!("Couldn't wait on an overlay swapchain image: {}", e);
+                vr::EVROverlayError::InvalidHandle
+            })?;
 
             let extent = backend.copy_overlay_to_swapchain(b_texture, texture_bounds, idx as usize);
-            swapchain.release_image().unwrap();
+
+            swapchain.release_image().map_err(|e| {
+                crate::warn_once!("Couldn't release an overlay swapchain image: {}", e);
+                vr::EVROverlayError::InvalidHandle
+            })?;
 
             Ok(extent)
         }
@@ -1007,8 +1081,26 @@ impl vr::IVROverlay028_Interface for OverlayMan {
     ) -> bool {
         false
     }
-    fn WaitFrameSync(&self, _: u32) -> vr::EVROverlayError {
-        todo!()
+    /// Paces an overlay-only application, which never calls `WaitGetPoses`.
+    ///
+    /// An app started with `VRApplication_Overlay` submits no scene frames, so
+    /// this is the only thing driving the frame loop: it polls events, ends the
+    /// frame the app just drew into and waits for the next one. That is exactly
+    /// `WaitGetPoses` minus the pose arrays, so it defers to it rather than
+    /// duplicating the state machine. Under the default implicit timing mode
+    /// `WaitGetPoses` ends the previous frame itself, so an app that loops
+    /// wait -> set textures -> wait needs nothing else.
+    ///
+    /// The timeout is ignored; `xrWaitFrame` already blocks for the right
+    /// amount of time and has no timeout of its own.
+    fn WaitFrameSync(&self, _timeout_ms: u32) -> vr::EVROverlayError {
+        use vr::IVRCompositor029_Interface;
+
+        let Some(compositor) = self.compositor.get() else {
+            return vr::EVROverlayError::None;
+        };
+        compositor.WaitGetPoses(std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
+        vr::EVROverlayError::None
     }
     fn GetTransformForOverlayCoordinates(
         &self,
@@ -1289,21 +1381,31 @@ impl vr::IVROverlay028_Interface for OverlayMan {
 
     fn GetOverlayColor(
         &self,
-        _: vr::VROverlayHandle_t,
-        _: *mut f32,
-        _: *mut f32,
-        _: *mut f32,
+        handle: vr::VROverlayHandle_t,
+        red: *mut f32,
+        green: *mut f32,
+        blue: *mut f32,
     ) -> vr::EVROverlayError {
-        todo!()
+        get_overlay!(self, handle, overlay);
+        let [r, g, b] = overlay.color;
+        for (ptr, value) in [(red, r), (green, g), (blue, b)] {
+            if !ptr.is_null() {
+                unsafe { ptr.write(value) };
+            }
+        }
+        vr::EVROverlayError::None
     }
     fn SetOverlayColor(
         &self,
-        _: vr::VROverlayHandle_t,
-        _: f32,
-        _: f32,
-        _: f32,
+        handle: vr::VROverlayHandle_t,
+        red: f32,
+        green: f32,
+        blue: f32,
     ) -> vr::EVROverlayError {
+        // Recorded but not composited - see `Overlay::color`.
         crate::warn_unimplemented!("SetOverlayColor");
+        get_overlay!(self, handle, mut overlay);
+        overlay.color = [red, green, blue];
         vr::EVROverlayError::None
     }
     fn GetOverlayFlags(&self, _: vr::VROverlayHandle_t, _: *mut u32) -> vr::EVROverlayError {
@@ -1606,5 +1708,64 @@ impl vr::IVROverlay007On010 for OverlayMan {
         _: *mut vr::vr_0_9_12::VREvent_t,
     ) -> bool {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(position: [f32; 3], orientation: [f32; 4]) -> xr::Posef {
+        xr::Posef {
+            position: xr::Vector3f {
+                x: position[0],
+                y: position[1],
+                z: position[2],
+            },
+            orientation: xr::Quaternionf {
+                x: orientation[0],
+                y: orientation[1],
+                z: orientation[2],
+                w: orientation[3],
+            },
+        }
+    }
+
+    /// wlx-overlay-s hands us `{-nan, -nan, -nan}` for overlays it positions
+    /// from a device that is not tracking. xrEndFrame rejects the whole
+    /// submission over one such layer, so these have to be caught before they
+    /// reach the runtime.
+    #[test]
+    fn nan_poses_are_rejected() {
+        assert!(!pose_is_valid(&pose(
+            [f32::NAN, f32::NAN, f32::NAN],
+            [0.0, 0.0, 0.0, 1.0]
+        )));
+        assert!(!pose_is_valid(&pose(
+            [0.0, 0.0, -0.5],
+            [0.0, f32::NAN, 0.0, 1.0]
+        )));
+        assert!(!pose_is_valid(&pose(
+            [f32::INFINITY, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0]
+        )));
+    }
+
+    /// Finite but unnormalizable: the runtime rejects this too.
+    #[test]
+    fn zero_orientation_is_rejected() {
+        assert!(!pose_is_valid(&pose(
+            [0.0, 0.0, -0.5],
+            [0.0, 0.0, 0.0, 0.0]
+        )));
+    }
+
+    #[test]
+    fn ordinary_poses_are_accepted() {
+        assert!(pose_is_valid(&pose([0.0, 0.0, -0.5], [0.0, 0.0, 0.0, 1.0])));
+        assert!(pose_is_valid(&pose(
+            [-1.5, 2.0, 3.25],
+            [0.5, 0.5, 0.5, 0.5]
+        )));
     }
 }

@@ -2039,4 +2039,77 @@ mod tests {
         f.comp.PostPresentHandoff();
         f.check_frame_state(fakexr::FrameState::Ended);
     }
+
+    /// The setter cannot composite a tint without
+    /// KHR_composition_layer_color_scale_bias, but applications read the value
+    /// back to decide what to draw, so the pair has to agree.
+    #[test]
+    fn overlay_colour_round_trips() {
+        use crate::overlay::OverlayMan;
+        use vr::IVROverlay027_Interface;
+
+        let f = Fixture::new();
+        let overlays = Arc::new(OverlayMan::new(f.comp.openxr.clone(), &Injector::default()));
+
+        let mut overlay = 0;
+        assert_eq!(
+            overlays.CreateOverlay(c"tint".as_ptr(), c"Tint".as_ptr(), &mut overlay),
+            vr::EVROverlayError::None
+        );
+
+        let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+        assert_eq!(
+            overlays.GetOverlayColor(overlay, &mut r, &mut g, &mut b),
+            vr::EVROverlayError::None
+        );
+        assert_eq!([r, g, b], [1.0, 1.0, 1.0], "untinted overlays start white");
+
+        assert_eq!(
+            overlays.SetOverlayColor(overlay, 0.25, 0.5, 0.75),
+            vr::EVROverlayError::None
+        );
+        assert_eq!(
+            overlays.GetOverlayColor(overlay, &mut r, &mut g, &mut b),
+            vr::EVROverlayError::None
+        );
+        assert_eq!([r, g, b], [0.25, 0.5, 0.75]);
+    }
+
+    /// An overlay-only app (`VRApplication_Overlay`) never calls WaitGetPoses,
+    /// so WaitFrameSync has to drive the frame loop on its own. wlx-overlay-s
+    /// and wayvr do exactly this, once per frame, forever.
+    #[test]
+    fn wait_frame_sync_drives_the_frame_loop() {
+        use crate::overlay::OverlayMan;
+        use vr::IVROverlay027_Interface;
+
+        let f = Fixture::new();
+        let overlays = Arc::new(OverlayMan::new(f.comp.openxr.clone(), &Injector::default()));
+        f.comp.overlays.set(Arc::downgrade(&overlays));
+        overlays.compositor.set(Arc::downgrade(&f.comp));
+
+        let mut overlay = 0;
+        assert_eq!(
+            overlays.CreateOverlay(
+                c"test_overlay".as_ptr(),
+                c"TestOverlay".as_ptr(),
+                &mut overlay
+            ),
+            vr::EVROverlayError::None
+        );
+
+        // Two turns of the loop the app actually runs. Nothing else advances
+        // the frame, so if the sync does not do it the session never leaves
+        // Ended and the overlay is never composited.
+        f.check_frame_state(fakexr::FrameState::Ended);
+        for _ in 0..2 {
+            assert_eq!(overlays.WaitFrameSync(100), vr::EVROverlayError::None);
+            assert_eq!(
+                overlays.SetOverlayTexture(overlay, &FakeGraphicsData::texture(&f.vk)),
+                vr::EVROverlayError::None
+            );
+            assert_eq!(overlays.ShowOverlay(overlay), vr::EVROverlayError::None);
+            f.check_frame_state(fakexr::FrameState::Begun);
+        }
+    }
 }
