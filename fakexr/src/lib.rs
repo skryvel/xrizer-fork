@@ -1797,11 +1797,27 @@ extern "system" fn enumerate_swapchain_images(
     xr::Result::SUCCESS
 }
 
+std::thread_local! {
+    /// Makes xrAcquireSwapchainImage fail, so the compositor's handling of a
+    /// runtime that stops handing out images can be tested. Thread local
+    /// because tests run in parallel.
+    static FAIL_ACQUIRE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes xrAcquireSwapchainImage return ERROR_RUNTIME_FAILURE on this thread,
+/// as WiVRn does when its stream drops.
+pub fn set_swapchain_acquire_failure(fail: bool) {
+    FAIL_ACQUIRE.with(|f| f.set(fail));
+}
+
 extern "system" fn acquire_swapchain_image(
     swapchain: xr::Swapchain,
     _info: *const xr::SwapchainImageAcquireInfo,
     _index: *mut u32,
 ) -> xr::Result {
+    if FAIL_ACQUIRE.with(|f| f.get()) {
+        return xr::Result::ERROR_RUNTIME_FAILURE;
+    }
     let swapchain = get_handle!(swapchain);
     swapchain.image_acquired.store(true, Ordering::Relaxed);
     xr::Result::SUCCESS
