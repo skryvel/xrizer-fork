@@ -23,6 +23,8 @@ pub struct VulkanData {
     pub queue: vk::Queue,
     pub queue_family_index: u32,
     real_data: Option<RealSessionData>,
+    stage: Option<super::vulkan_stage::StageRenderer>,
+    stage_failed: bool,
 }
 
 impl Drop for VulkanData {
@@ -30,6 +32,8 @@ impl Drop for VulkanData {
         unsafe {
             self.device.device_wait_idle().unwrap();
         }
+        // Must happen before a temporary session destroys the device below.
+        self.stage.take();
         match &self.real_data {
             // Temporary session - we created these handles, so let's destroy them
             None => unsafe {
@@ -311,6 +315,204 @@ impl GraphicsBackend for VulkanData {
         }
     }
 
+    fn srgba_swapchain_format(&self) -> Option<<Self::Api as xr::Graphics>::Format> {
+        Some(vk::Format::R8G8B8A8_SRGB.as_raw() as _)
+    }
+
+    fn render_stage(
+        &mut self,
+        model: &std::sync::Arc<crate::stage::StageModel>,
+        image: &u64,
+        extent: xr::Extent2Di,
+        views: &[xr::View; 2],
+    ) -> bool {
+        let model_id = std::sync::Arc::as_ptr(model) as usize;
+        if self
+            .stage
+            .as_ref()
+            .is_some_and(|s| s.model_id() != model_id)
+        {
+            // A different stage model was set; rebuild.
+            self.stage = None;
+            self.stage_failed = false;
+        }
+        if self.stage.is_none() {
+            if self.stage_failed {
+                return false;
+            }
+            match super::vulkan_stage::StageRenderer::new(
+                self,
+                model,
+                model_id,
+                vk::Format::R8G8B8A8_SRGB,
+                vk::Extent2D {
+                    width: extent.width as u32,
+                    height: extent.height as u32,
+                },
+            ) {
+                Some(r) => self.stage = Some(r),
+                None => {
+                    warn!("Failed to create stage renderer");
+                    self.stage_failed = true;
+                    return false;
+                }
+            }
+        }
+        self.stage
+            .as_mut()
+            .unwrap()
+            .render(vk::Image::from_raw(*image), views)
+    }
+
+    fn upload_rgba_pixels(&self, image: u64, extent: xr::Extent2Di, data: &[u8]) -> bool {
+        let image = vk::Image::from_raw(image);
+        let device = &self.device;
+
+        unsafe {
+            let Ok(buffer) = device.create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(data.len() as u64)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            ) else {
+                return false;
+            };
+            let reqs = device.get_buffer_memory_requirements(buffer);
+            let props = self
+                .instance
+                .get_physical_device_memory_properties(self.physical_device);
+            let mem_type = (0..props.memory_type_count).find(|i| {
+                (reqs.memory_type_bits & (1 << i)) != 0
+                    && props.memory_types[*i as usize].property_flags.contains(
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+            });
+            let Some(mem_type) = mem_type else {
+                device.destroy_buffer(buffer, None);
+                return false;
+            };
+            let Ok(memory) = device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(reqs.size)
+                    .memory_type_index(mem_type),
+                None,
+            ) else {
+                device.destroy_buffer(buffer, None);
+                return false;
+            };
+            let cleanup = |pool: Option<vk::CommandPool>| {
+                if let Some(pool) = pool {
+                    device.destroy_command_pool(pool, None);
+                }
+                device.destroy_buffer(buffer, None);
+                device.free_memory(memory, None);
+            };
+            if device.bind_buffer_memory(buffer, memory, 0).is_err() {
+                cleanup(None);
+                return false;
+            }
+            let Ok(ptr) = device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            else {
+                cleanup(None);
+                return false;
+            };
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast(), data.len());
+            device.unmap_memory(memory);
+
+            let Ok(pool) = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family_index),
+                None,
+            ) else {
+                cleanup(None);
+                return false;
+            };
+            let Ok(bufs) = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            ) else {
+                cleanup(Some(pool));
+                return false;
+            };
+            let buf = bufs[0];
+
+            let subresource_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            self.record_commands(buf, || {
+                self.device.cmd_pipeline_barrier(
+                    buf,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::empty(),
+                        dst_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        old_layout: vk::ImageLayout::UNDEFINED,
+                        new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        image,
+                        subresource_range,
+                        ..Default::default()
+                    }],
+                );
+                self.device.cmd_copy_buffer_to_image(
+                    buf,
+                    buffer,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy {
+                        buffer_offset: 0,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_offset: vk::Offset3D::default(),
+                        image_extent: vk::Extent3D {
+                            width: extent.width as u32,
+                            height: extent.height as u32,
+                            depth: 1,
+                        },
+                    }],
+                );
+                self.device.cmd_pipeline_barrier(
+                    buf,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier {
+                        src_access_mask: vk::AccessFlags::TRANSFER_WRITE,
+                        dst_access_mask: vk::AccessFlags::empty(),
+                        old_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        image,
+                        subresource_range,
+                        ..Default::default()
+                    }],
+                );
+            });
+            // The staging buffer must outlive the copy; this is a one-time
+            // upload, so a queue stall is acceptable.
+            let _ = device.queue_wait_idle(self.queue);
+            cleanup(Some(pool));
+        }
+        true
+    }
+
     fn copy_overlay_to_swapchain(
         &mut self,
         texture: *const vr::VRVulkanTextureData_t,
@@ -511,6 +713,8 @@ impl VulkanData {
             queue: vk::Queue::from_raw(data.m_pQueue as _),
             queue_family_index: data.m_nQueueFamilyIndex,
             real_data: Default::default(),
+            stage: None,
+            stage_failed: false,
         }
     }
 
@@ -591,6 +795,8 @@ impl VulkanData {
             queue,
             queue_family_index,
             real_data: Default::default(),
+            stage: None,
+            stage_failed: false,
         }
     }
 }

@@ -1,5 +1,6 @@
 mod gl;
 mod vulkan;
+mod vulkan_stage;
 
 use derive_more::{From, TryInto};
 pub use gl::GlData;
@@ -64,6 +65,36 @@ pub trait GraphicsBackend: Into<SupportedBackend> {
         bounds: vr::VRTextureBounds_t,
         image_index: usize,
     ) -> xr::Extent2Di;
+
+    /// Format for xrizer's internally generated RGBA8 sRGB images, or None if
+    /// the backend doesn't support uploading them.
+    fn srgba_swapchain_format(&self) -> Option<<Self::Api as xr::Graphics>::Format> {
+        None
+    }
+
+    /// Uploads raw RGBA8 pixel data into a swapchain image. Returns false if
+    /// unsupported or the upload failed.
+    fn upload_rgba_pixels(
+        &self,
+        _image: <Self::Api as xr::Graphics>::SwapchainImage,
+        _extent: xr::Extent2Di,
+        _data: &[u8],
+    ) -> bool {
+        false
+    }
+
+    /// Renders both eyes of a stage override model into a two-layer swapchain
+    /// image (created with srgba_swapchain_format). Returns false if
+    /// unsupported or rendering failed.
+    fn render_stage(
+        &mut self,
+        _model: &std::sync::Arc<crate::stage::StageModel>,
+        _image: &<Self::Api as xr::Graphics>::SwapchainImage,
+        _extent: xr::Extent2Di,
+        _views: &[xr::View; 2],
+    ) -> bool {
+        false
+    }
 }
 
 #[derive(macros::Backends, TryInto, From)]

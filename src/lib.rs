@@ -15,6 +15,7 @@ mod quirks;
 mod rendermodels;
 mod screenshots;
 mod settings;
+mod stage;
 mod system;
 
 #[cfg(not(test))]
